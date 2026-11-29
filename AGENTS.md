@@ -1,0 +1,12 @@
+# SuperMimic
+
+This is a project to reproduce some results from SuperMimic. There are several useful resources:
+
+- SuperMimic Paper: https://arxiv.org/pdf/2610.28480
+- Official Code: https://github.com/hybridrobotics/supermimic
+- Dreamer Paper (https://arxiv.org/pdf/1912.01603). I think the methodology is very similar between Dreamer and SuperMimic conceptually.
+- My previous implementation of Dreamer (https://github.com/bstars/Dreamer-Walker)
+
+### 1. Working Agreements:
+- For data collection, let use MJLab. Use the conda environment named mjlab.
+- For code style/interface, make it similar to my Dreamer implementation.
