@@ -19,13 +19,15 @@ class GenCoordDynamics(nn.Module):
 
     https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/representations.py#L453
     """
-    def __init__(self, num_joints, dt):
+    def __init__(self, num_joints, dt, decimation):
         self.num_joints = num_joints
         self.full_state_dim = 3 + 4 + num_joints + 3 + 3 + num_joints
         self.aux_state_dim = 3 + 4
         self.rep_state_dim = 1 + 3 + 3 + 3 + num_joints + num_joints
         self.prediction_dim = 3 + 3 + num_joints
         self.dt = dt
+        self.decimation = decimation
+        self.C = (decimation + 1) / (2 * decimation)
 
 
     def decompose_full_state(self, full_state: torch.Tensor):
@@ -156,7 +158,65 @@ class GenCoordDynamics(nn.Module):
         ], dim=-1)
 
     def apply_prediction(self, aux_state, rep_state, prediction):
-        pass
+
+        _, _, root_lin_vel_b, root_ang_vel_b, joint_pos, joint_vel = self.decompose_rep_state(rep_state)
+        delta_lin_vel_b, delta_ang_vel_b, delta_joint_vel = self.decompose_prediction(prediction)
+        root_pos_w, root_quat_w = self.decompose_aux_state(aux_state)
+
+        #
+        # Velocity update (using old quaternion)
+        #
+        next_root_lin_vel_b = root_lin_vel_b + delta_lin_vel_b
+        next_root_ang_vel_b = root_ang_vel_b + delta_ang_vel_b
+        next_joint_vel = joint_vel + delta_joint_vel
+
+        next_root_lin_vel_w = quat_apply(root_quat_w, next_root_lin_vel_b)
+        next_root_ang_vel_w = quat_apply(root_quat_w, next_root_ang_vel_b)
+
+
+        #
+        # Position update with semi-implicit integration
+        # x_next - x0 = v0 * dt + a * dt**2 * (m + 1) / (2 * m)
+        # 
+        # where we assume a is constant acceleration, a*dt is the predicted change in velocity
+        #
+
+        next_joint_pos = joint_pos + joint_vel * self.dt + delta_joint_vel * self.C * self.dt
+        next_root_pos_w = root_pos_w + quat_apply(
+            root_quat_w, root_lin_vel_b + delta_ang_vel_b * self.C
+        ) * self.dt
+        next_root_quat_w = quat_mul(
+            root_quat_w, root_ang_vel_b * self.dt + delta_ang_vel_b * self.C * self.dt
+        )
+
+        #
+        # Velocity update (using new quaternion)
+        #
+        next_root_lin_vel_b = quat_apply_inverse(next_root_quat_w, next_root_lin_vel_w)
+        next_root_ang_vel_b = quat_apply_inverse(next_root_quat_w, next_root_ang_vel_w)
+
+
+        #
+        # Assemble next_aux_state
+        #
+        next_aux_state = torch.cat([next_root_pos_w, next_root_quat_w], dim=-1)
+
+        #
+        # Assemble next_rep_state
+        #
+        gravity = torch.zeros_like(root_pos_w)
+        gravity[...,-1] = -1.
+        next_projected_gravity = quat_apply_inverse(next_root_quat_w, gravity)
+        next_rep_state = torch.cat([
+            next_root_pos_w[..., 2:3], 
+            next_projected_gravity, 
+            next_root_lin_vel_b, 
+            next_root_ang_vel_b,
+            next_joint_pos, 
+            next_joint_vel
+        ], dim=-1)
+
+        return next_aux_state, next_rep_state
     
 
 
