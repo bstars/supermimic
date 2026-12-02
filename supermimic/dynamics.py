@@ -1,9 +1,11 @@
 import torch
 from torch import nn
 
-
 from mjlab.utils.lab_api.math import quat_inv, quat_mul, axis_angle_from_quat
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
+
+
+from supermimic.utils import construct_mlp
 
 
 
@@ -222,5 +224,45 @@ class GenCoordDynamics(nn.Module):
 
 
 class DynamicsNetwork(nn.Module):
-    pass
+    def __init__(
+        self, 
+        dynamics: GenCoordDynamics,
+        action_dim: int,
+        ctx_dim: int,
+        action_offset, 
+        action_scale,
+        hidden_dims=[1024, 1024],
+        device="cpu"
+    ):  
+        # TODO: State and action normalization
+
+        super().__init__()
+        self.dynamics = dynamics
+        self.action_dim = action_dim
+        self.ctx_dim = ctx_dim
+
+        self.action_offset = torch.as_tensor(action_offset, dtype=torch.float32, device=device)
+        self.action_scale = torch.as_tensor(action_scale, dtype=torch.float32, device=device)
+        self.mlp = construct_mlp(
+            [self.dynamics.rep_state_dim + action_dim + ctx_dim] + hidden_dims + dynamics.prediction_dim,
+        )
+
+    def forward(
+        self, 
+        rep_state: torch.Tensor,
+        aux_state: torch.Tensor,
+        ctx: torch.Tensor,
+        action: torch.Tensor
+    ):
+        """
+        rep_state: [batch, rep_state_dim]
+        aux_state: [batch, aux_state_dim]
+        ctx: [batch, ctx_dim]
+        """
+        action = self.action_scale * action + self.action_offset
+        x = torch.cat([rep_state, action, ctx], dim=-1)
+        prediction = self.mlp(x)
+        next_aux_state, next_rep_state = self.dynamics.apply_prediction(aux_state, rep_state, prediction)
+    
+        pass
 
