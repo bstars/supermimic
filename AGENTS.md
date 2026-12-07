@@ -10,3 +10,4 @@ This is a project to reproduce some results from SuperMimic. There are several u
 ### 1. Working Agreements:
 - For data collection, let use MJLab. Use the conda environment named mjlab.
 - For code style/interface, make it similar to my Dreamer implementation.
+- When refer to github code, give me link and line number

@@ -5,7 +5,7 @@ from mjlab.utils.lab_api.math import quat_inv, quat_mul, axis_angle_from_quat
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
 
-from supermimic.utils import construct_mlp
+from supermimic.utils import construct_mlp, quat_integrate
 
 
 
@@ -185,9 +185,9 @@ class GenCoordDynamics(nn.Module):
 
         next_joint_pos = joint_pos + joint_vel * self.dt + delta_joint_vel * self.C * self.dt
         next_root_pos_w = root_pos_w + quat_apply(
-            root_quat_w, root_lin_vel_b + delta_ang_vel_b * self.C
+            root_quat_w, root_lin_vel_b + delta_lin_vel_b * self.C
         ) * self.dt
-        next_root_quat_w = quat_mul(
+        next_root_quat_w = quat_integrate(
             root_quat_w, root_ang_vel_b * self.dt + delta_ang_vel_b * self.C * self.dt
         )
 
@@ -263,6 +263,8 @@ class DynamicsNetwork(nn.Module):
         x = torch.cat([rep_state, action, ctx], dim=-1)
         prediction = self.mlp(x)
         next_aux_state, next_rep_state = self.dynamics.apply_prediction(aux_state, rep_state, prediction)
+        return next_rep_state, next_aux_state
     
+    def rollout_train(self, init_rep_state, init_aux_state):
         pass
 

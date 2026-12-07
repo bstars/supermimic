@@ -28,7 +28,6 @@ def quat_integrate(quat: torch.Tensor, angle_axis):
     """
     :param quat: base quaternion, [..., 4]
     :param angle_axis: angular velocity * dt in body frame, [..., 3]
-
     """
 
     angle = torch.linalg.vector_norm(angle_axis, dim=-1) + 1e-7 # [...,]
@@ -37,7 +36,7 @@ def quat_integrate(quat: torch.Tensor, angle_axis):
     dq = torch.cat([
         torch.cos(half_angle)[..., None],
         torch.sin(half_angle)[..., None] * axis    
-    ])
+    ], dim=-1)
     qnext = quat_mul(quat, dq)
     return F.normalize(qnext, p=2, dim=-1, eps=1e-7)
 
