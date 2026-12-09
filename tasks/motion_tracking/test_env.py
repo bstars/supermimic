@@ -4,7 +4,7 @@ from mjlab.viewer import ViewerConfig
 
 
 
-
+import tasks.motion_tracking.events as mt_events
 import tasks.motion_tracking.scene as mt_scene
 import tasks.motion_tracking.commands as mt_commands
 import tasks.motion_tracking.actions as mt_actions
@@ -19,7 +19,7 @@ def make_env_cfg(
     debug_vis=False
 ):
     scene = mt_scene.make_scene_cfg(num_envs, env_spacing)
-    
+    events = mt_events.make_events_cfg()
     commands = mt_commands.make_commands_cfg(
         motions,
         num_future_frames=num_future_frames,
@@ -50,6 +50,7 @@ def make_env_cfg(
 
     env_cfg = ManagerBasedRlEnvCfg(
         scene=scene,
+        events=events,
         commands=commands,
         actions=actions,
         terminations=terminations,

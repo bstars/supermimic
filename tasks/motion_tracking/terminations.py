@@ -15,14 +15,14 @@ def bad_anchor_z(env: ManagerBasedRlEnv, command_name: str, asset_cfg: SceneEnti
     robot: Entity = env.scene[asset_cfg.name]
 
     return torch.abs(
-        command.ref_anchor_pos_w[:, -1] - robot.data.body_link_pos_w[:, asset_cfg.body_ids[0], -1]
+        command.ref_anchor_pos_w()[:, -1] - robot.data.body_link_pos_w[:, asset_cfg.body_ids[0], -1]
     ) > threshold
 
 def bad_anchor_ori(env: ManagerBasedRlEnv, command_name: str, asset_cfg: SceneEntityCfg, threshold: float):
     command: MotionCommand = env.command_manager.get_term(command_name)
     robot: Entity = env.scene[asset_cfg.name]
 
-    ref_gravity = quat_apply_inverse(command.ref_anchor_quat_w, robot.data.gravity_vec_w)
+    ref_gravity = quat_apply_inverse(command.ref_anchor_quat_w(), robot.data.gravity_vec_w)
     rob_gravity = quat_apply_inverse(robot.data.body_link_quat_w[:, asset_cfg.body_ids[0], :], robot.data.gravity_vec_w)
 
     return (ref_gravity[:, 2] - rob_gravity[:, 2]).abs() > threshold
