@@ -145,10 +145,63 @@ def sim_ctx_encoder_bias(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg) -> t
     return _normalize_sim_ctx(bias, ranges)
 
 def make_sim_ctx_obs_group_cfg() -> ObservationGroupCfg:
-    pass
+    _feet_friction = ObservationTermCfg(
+        func=sim_ctx_feet_friction,
+        params={"asset_cfg": SceneEntityCfg(name="robot", geom_names=r"^(left|right)_foot[1-7]_collision$")}
+    )
+
+    _torso_com = ObservationTermCfg(
+        func=sim_ctx_torso_com,
+        params={"asset_cfg": SceneEntityCfg(name="robot", body_names=("torso_link",))}
+    )
+
+    _encoder_bias = ObservationTermCfg(
+        func=sim_ctx_encoder_bias,
+        params={"asset_cfg": SceneEntityCfg(name="robot")}
+    )
+
+    return ObservationGroupCfg(
+        terms={
+            "feet_friction": _feet_friction,
+            "torso_com": _torso_com,
+            "encoder_bias": _encoder_bias
+        },
+        concatenate_terms=True,
+        enable_corruption=False,
+    )
 
 
+"""
+Motion Command Observation
+"""
 
+def motion_frame_idx(env: ManagerBasedRlEnv, command_name: str):
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    return command.frame_idx[:, None]
+
+def make_frame_idx_obs_group_cfg() -> ObservationGroupCfg:
+    _frame_idx = ObservationTermCfg(
+        func=motion_frame_idx,
+        params={"command_name": "motion"}
+    )
+
+    return ObservationGroupCfg(
+        terms={
+            "frame_idx": _frame_idx,
+        },
+        concatenate_terms=True,
+        enable_corruption=False,
+    )
+
+
+def make_observations_cfg():
+    observations = {
+        "full_state": make_full_state_obs_group_cfg(),
+        "sim_ctx": make_sim_ctx_obs_group_cfg(),
+        "frame_idx": make_frame_idx_obs_group_cfg()
+    }
+
+    return observations
 
 
 

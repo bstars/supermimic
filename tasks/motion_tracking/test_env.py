@@ -7,6 +7,7 @@ from mjlab.viewer import ViewerConfig
 import tasks.motion_tracking.events as mt_events
 import tasks.motion_tracking.scene as mt_scene
 import tasks.motion_tracking.commands as mt_commands
+import tasks.motion_tracking.observations as mt_observations
 import tasks.motion_tracking.actions as mt_actions
 import tasks.motion_tracking.terminations as mt_terminations
 
@@ -29,6 +30,7 @@ def make_env_cfg(
         play_start_idx=None,
         debug_vis=debug_vis
     )
+    observations = mt_observations.make_observations_cfg()
     actions = mt_actions.make_actions_cfg()
     terminations = mt_terminations.make_termination_cfg()
 
@@ -52,6 +54,7 @@ def make_env_cfg(
         scene=scene,
         events=events,
         commands=commands,
+        observations=observations,
         actions=actions,
         terminations=terminations,
         sim=sim,
