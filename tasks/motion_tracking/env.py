@@ -75,7 +75,7 @@ def run_env(num_steps=100, enable_viewer=False):
     cfg = make_env_cfg(
         num_envs=4,
         env_spacing=2.0,
-        motions=["walk1_subject1"],
+        motions=["walk1_subject1", "dance1_subject2", "dance1_subject3"],
         num_future_frames=5,
         num_future_spacing=10,
         data_num_frames=2000,
@@ -105,7 +105,7 @@ def run_env(num_steps=100, enable_viewer=False):
             # Replace action here with your policy's output.
             obs, reward, terminated, truncated, extras = env.step(action)
             # print(f"Step {step}: {list(obs.keys())}, {reward}")
-            print(obs["full_state"].shape, obs["sim_ctx"].shape, obs["frame_idx"].shape)
+            print(obs["full_state"].shape, obs["sim_ctx"].shape, obs["motion"].shape)
             # print(obs.shape)
 
             if viewer is not None:
@@ -115,7 +115,7 @@ def run_env(num_steps=100, enable_viewer=False):
                 remaining = env.step_dt - (time.perf_counter() - start)
                 if remaining > 0:
                     time.sleep(remaining)
-    except:
+    finally:
         if viewer is not None: viewer.close()
         env.close()
 

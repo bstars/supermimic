@@ -215,30 +215,17 @@ def make_sim_ctx_obs_group_cfg() -> ObservationGroupCfg:
 Motion Command Observation
 """
 
-def motion_motion_idx(env: ManagerBasedRlEnv, command_name: str):
-    command: MotionCommandTerm = env.command_manager.get_term(command_name)
-    return command._motion_idx[:, None]
 
-def motion_time_step(env: ManagerBasedRlEnv, command_name: str):
-    command: MotionCommandTerm = env.command_manager.get_term(command_name)
-    return command._time_steps[:, None]
 
 def make_motion_obs_group_cfg() -> ObservationGroupCfg:
-    _motion_idx = ObservationTermCfg(
-        func=motion_motion_idx,
-        params={"command_name": "motion"}
-    )
 
-    _time_step = ObservationTermCfg(
-        func=motion_time_step,
-        params={"command_name": "motion"}
+    _motion = ObservationTermCfg(
+        func=mdp.generated_commands,
+        params={ "command_name": "motion" }
     )
 
     return ObservationGroupCfg(
-        terms={
-            "motion_idx": _motion_idx,
-            "time_step": _time_step
-        },
+        terms={ "motion": _motion },
         concatenate_terms=True,
         concatenate_dim=-1,
         enable_corruption=False,

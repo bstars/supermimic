@@ -109,10 +109,7 @@ class MotionCommandTerm(CommandTerm):
         # Commands
         #
         self._resampled = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._command = torch.zeros([self.num_envs, (29+29) * self.cfg.num_future_frames], dtype=torch.float32, device=self.device) # (joint_pos + joint_vel) * num_future_frames
-        self._motion_idx = torch.zeros([self.num_envs], dtype=torch.long, device=self.device)
-        self._time_steps = torch.zeros([self.num_envs], dtype=torch.long, device=self.device) # time step of frame in motion clip
-        self._frame_idx = torch.zeros([self.num_envs, self.cfg.num_future_frames], dtype=torch.long, device=self.device) # index in all reference frames.num_future_frames, device=self.device) * self.cfg.num_future_spacing
+        self._motion = torch.zeros([self.num_envs, 2], dtype=torch.long, device=self.device) # first column is motion idx, second column is time step in that motion
         self._frame_offsets = torch.arange(self.cfg.num_future_frames, device=self.device) * self.cfg.num_future_spacing
         
         #
@@ -131,85 +128,71 @@ class MotionCommandTerm(CommandTerm):
     #
     # Joints
     #
-    def ref_joint_pos(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._q_hist[idx, 7:]
+    def ref_joint_pos(self, frame_idx):
+        return self._q_hist[frame_idx, 7:]
 
-    def ref_joint_vel(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._qdot_hist[idx, 6:]
+    def ref_joint_vel(self, frame_idx):
+        return self._qdot_hist[frame_idx, 6:]
 
     #
     # Reference Root
     #
-    def ref_root_pos_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._q_hist[idx, :3]
+    def ref_root_pos_w(self, frame_idx):
+        return self._q_hist[frame_idx, :3]
 
-    def ref_root_quat_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._q_hist[idx, 3:7]
+    def ref_root_quat_w(self, frame_idx):
+        return self._q_hist[frame_idx, 3:7]
 
-    def ref_root_lin_vel_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._qdot_hist[idx, :3]
+    def ref_root_lin_vel_w(self, frame_idx):
+        return self._qdot_hist[frame_idx, :3]
 
-    def ref_root_ang_vel_b(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._qdot_hist[idx, 3:6]
+    def ref_root_ang_vel_b(self, frame_idx):
+        return self._qdot_hist[frame_idx, 3:6]
 
 
     #
     # Reference Anchor Body
     #
-    def ref_anchor_pos_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._poses_hist[idx, 0, :3] 
-    def ref_anchor_quat_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._poses_hist[idx, 0, 3:]
+    def ref_anchor_pos_w(self, frame_idx):
+        return self._poses_hist[frame_idx, 0, :3] 
+    
+    def ref_anchor_quat_w(self, frame_idx):
+        return self._poses_hist[frame_idx, 0, 3:]
 
-    def ref_anchor_lin_vel_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._vels_hist[idx, 0, :3]
+    def ref_anchor_lin_vel_w(self, frame_idx):
+        return self._vels_hist[frame_idx, 0, :3]
 
-    def ref_anchor_ang_vel_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._vels_hist[idx, 0, 3:]
+    def ref_anchor_ang_vel_w(self, frame_idx):
+        return self._vels_hist[frame_idx, 0, 3:]
 
     #
     # Reference Tracked Bodies
     #
-    def ref_body_pos_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._poses_hist[idx, :, :3]
+    def ref_body_pos_w(self, frame_idx):
+        return self._poses_hist[frame_idx, :, :3]
 
-    def ref_body_quat_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._poses_hist[idx, :, 3:7]
+    def ref_body_quat_w(self, frame_idx):
+        return self._poses_hist[frame_idx, :, 3:7]
 
-    def ref_body_lin_vel_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._vels_hist[idx, :, :3]
+    def ref_body_lin_vel_w(self, frame_idx):
+        return self._vels_hist[frame_idx, :, :3]
 
-    def ref_body_ang_vel_w(self, frame_idx=None):
-        idx = frame_idx if frame_idx is not None else self._frame_idx
-        return self._vels_hist[idx, :, 3:]
+    def ref_body_ang_vel_w(self, frame_idx):
+        return self._vels_hist[frame_idx, :, 3:]
 
 
     #
     # Core Update
     #
-    def get_frame_idx(self, motion_idx: torch.Tensor, time_steps: torch.Tensor, include_future=True):
+    def get_frame_idx(self, motion: torch.Tensor=None, include_future=True):
         """
-        :param motion_idx: [batch, ]
-        :param time_steps: [batch, ]
-
+        :param motion: [batch, 2]
         :return 
             if include_future: [batch, num_future_frames]
             else: batch
         """
-        current_idx = self._motion_starts[motion_idx] + time_steps
+        _motion = motion if motion is not None else self._motion
+        current_idx = self._motion_starts[_motion[:,0]] + _motion[:,1]
         if include_future: return current_idx[:, None] + self._frame_offsets[None, :]
         else: return current_idx
 
@@ -222,10 +205,11 @@ class MotionCommandTerm(CommandTerm):
         joint_vel = self._qdot_hist[frame_idx, 6:]    # [batch, num_future_frames, 29]
         return torch.cat([joint_pos, joint_vel], dim=-1).flatten(start_dim=1)
 
+
     @torch.no_grad()
-    def _update_command_tensor(self, env_ids):
-        env_ids = env_ids if env_ids is not None else slice(None)
-        self._command[env_ids] = self.compute_command(self._frame_idx[env_ids])
+    def compute_goal(self, motion):
+        # TODO: Start from there
+        pass
 
 
 
@@ -237,23 +221,24 @@ class MotionCommandTerm(CommandTerm):
         #
         # Sample motion clip and frames
         #
-        self._motion_idx[env_ids] = torch.randint(low=0, high=self.num_motions, size=(len(env_ids),), device=self.device)
-        motion_num_frames = self._num_frames[self._motion_idx[env_ids]]
+        self._motion[env_ids, 0] = torch.randint(low=0, high=self.num_motions, size=(len(env_ids),), device=self.device)
+        motion_num_frames = self._num_frames[self._motion[env_ids, 0]]
         num_valid_starts = motion_num_frames - (self.cfg.num_future_frames-1) * self.cfg.num_future_spacing - 1
 
         if self.cfg.play_start_idx is not None:
-            self._time_steps[env_ids] = self.cfg.play_start_idx
+            self._motion[env_ids, 1] = self.cfg.play_start_idx
         else:
-            self._time_steps[env_ids] = (torch.rand(len(env_ids), device=self.device) * num_valid_starts).long()
-        self._frame_idx[env_ids] = self.get_frame_idx(self._motion_idx[env_ids], self._time_steps[env_ids])
+            self._motion[env_ids, 1] = (torch.rand(len(env_ids), device=self.device) * num_valid_starts).long()
+
+        frame_idx = self.get_frame_idx(self._motion[env_ids], include_future=False)
 
         #
         # Randomize and reset robot start state
         #
-        root_pos_w = self.ref_root_pos_w()[env_ids,0].clone() + self._env.scene.env_origins[env_ids].clone()
-        root_quat_w = self.ref_root_quat_w()[env_ids,0].clone()
-        root_lin_vel_w = self.ref_root_lin_vel_w()[env_ids,0].clone()
-        root_ang_vel_w = quat_apply(root_quat_w, self.ref_root_ang_vel_b()[env_ids,0].clone())
+        root_pos_w = self.ref_root_pos_w(frame_idx) + self._env.scene.env_origins[env_ids]
+        root_quat_w = self.ref_root_quat_w(frame_idx).clone()
+        root_lin_vel_w = self.ref_root_lin_vel_w(frame_idx).clone()
+        root_ang_vel_w = quat_apply(root_quat_w, self.ref_root_ang_vel_b(frame_idx))
 
         # randomize root pose
         ranges = [
@@ -284,8 +269,8 @@ class MotionCommandTerm(CommandTerm):
         #
         # Randomize and reset joint 
         #
-        joint_pos = self.ref_joint_pos()[env_ids,0].clone()
-        joint_vel = self.ref_joint_vel()[env_ids,0].clone()
+        joint_pos = self.ref_joint_pos(frame_idx).clone()
+        joint_vel = self.ref_joint_vel(frame_idx).clone()
         joint_pos += sample_uniform(
             lower=self.cfg.joint_pos_noise_range[0],
             upper=self.cfg.joint_pos_noise_range[1],
@@ -300,7 +285,6 @@ class MotionCommandTerm(CommandTerm):
         # Update
         #
         self.robot.clear_state(env_ids=env_ids)
-        self._update_command_tensor(env_ids)
         self._resampled[env_ids] = True
 
 
@@ -308,24 +292,20 @@ class MotionCommandTerm(CommandTerm):
     def _update_command(self):
         env_ids = (~self._resampled).nonzero(as_tuple=False).squeeze(-1)
         if env_ids.numel() > 0:
-            self._time_steps[env_ids] += 1
-            self._frame_idx[env_ids] = self.get_frame_idx(self._motion_idx[env_ids], self._time_steps[env_ids])
+            self._motion[env_ids, 1] += 1
 
-        self._update_command_tensor(None)
         self._resampled[:] = False
 
-    def motion_finished(self, motion_idx=None, time_steps=None):
-        _time_steps = time_steps if time_steps is not None else self._time_steps
-        _motion_idx = motion_idx if motion_idx is not None else self._motion_idx
+    def motion_finished(self, motion=None):
+        _motion = motion if motion is not None else self._motion
+        _time_steps = _motion[:,1]
+        _motion_idx = _motion[:,0]
         return _time_steps + (self.cfg.num_future_frames - 1) * self.cfg.num_future_spacing + 1 >= self._num_frames[_motion_idx]
 
     @property
     def command(self):
-        return self._command
+        return self._motion
 
-    @property
-    def frame_idx(self):
-        return self._frame_idx
 
     def _update_metrics(self): pass
 
@@ -342,12 +322,22 @@ class MotionCommandTerm(CommandTerm):
         free_joint_q_adr = indexing.free_joint_q_adr.cpu().numpy()
         joint_q_adr = indexing.joint_q_adr.cpu().numpy()
 
+        frame_idx = self.get_frame_idx(include_future=False)
+
         for idx in env_indices:
+            f = frame_idx[idx]
             qpos = np.zeros(self._env.sim.mj_model.nq)
-            qpos[free_joint_q_adr[0:3]] = (self.ref_root_pos_w()[idx,0] + self._env.scene.env_origins[idx]).cpu().numpy()
-            qpos[free_joint_q_adr[3:7]] = self.ref_root_quat_w()[idx,0].cpu().numpy()
-            qpos[joint_q_adr] = self.ref_joint_pos()[idx,0].cpu().numpy()
-            visualizer.add_ghost_mesh(qpos, model=self.ghost_model, label="ghost_%d" % idx)
+
+            qpos[free_joint_q_adr[0:3]] = (
+                self.ref_root_pos_w(f) + self._env.scene.env_origins[idx]
+            ).cpu().numpy()
+
+            qpos[free_joint_q_adr[3:7]] = self.ref_root_quat_w(f).cpu().numpy()
+            qpos[joint_q_adr] = self.ref_joint_pos(f).cpu().numpy()
+
+            visualizer.add_ghost_mesh(
+                qpos, model=self.ghost_model, label="ghost_%d" % idx
+            )
 
 @dataclass
 class MotionCommandCfg(CommandTermCfg):
