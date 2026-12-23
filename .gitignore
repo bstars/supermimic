@@ -1,0 +1,8 @@
+.agents/
+.codex/
+.vscode/
+
+__pycache__/
+*.py[cod]
+
+MUJOCO_LOG.TXT
