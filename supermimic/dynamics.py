@@ -10,7 +10,10 @@ from utils import construct_mlp, quat_integrate
 
 class GenCoordDynamics(nn.Module):
     """
-    Full state: [root_pos_w, root_quat_w, joint_pos, root_lin_vel_w, root_ang_vel_w, joint_vel]    
+    sim_ctx: [friction_coef, torso_com_offset, encoder_bias]
+    Proprio: [root_ang_vel_b, projected_gravity, joint_pos(rel), joint_vel(rel), last_action]
+
+    Full state: [root_pos_w, root_quat_w, joint_pos, root_lin_vel_w, root_ang_vel_w, joint_vel]
     Aux state: [root_pos_w, root_quat_w]
     Rep state: [root_z, projected_gravity, root_lin_vel_b, root_ang_vel_b, joint_pos, joint_vel]
     Prediction: [delta_root_lin_vel_b, delta_root_ang_vel_b, delta_joint_vel] (acceleration * dt in generalized coordinate)

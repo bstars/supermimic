@@ -7,7 +7,11 @@ This is a project to reproduce some results from SuperMimic. There are several u
 - Dreamer Paper (https://arxiv.org/pdf/1912.01603). I think the methodology is very similar between Dreamer and SuperMimic conceptually.
 - My previous implementation of Dreamer (https://github.com/bstars/Dreamer-Walker)
 
-### 1. Working Agreements:
+### Working Agreements:
 - For python environment, use the conda environment named mjlab.
 - When refer to code on github, also give me github filename and line number.
 - For code style/interface, make it similar to my Dreamer implementation.
+
+
+
+### Implementation Details and Comparison to Official Code

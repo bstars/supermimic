@@ -19,14 +19,15 @@ https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/tasks/env_
 """
 def make_proprio_obs_group_cfg() -> ObservationGroupCfg:
 
-    _projected_gravity = ObservationTermCfg(
-        func=mdp.projected_gravity, 
-        params={"asset_cfg": mdp.SceneEntityCfg(name="robot")}
-    )
 
     _base_ang_vel = ObservationTermCfg(
         func=mdp.base_ang_vel,
         params={"asset_cfg": mdp.SceneEntityCfg(name="robot")},
+    )
+
+    _projected_gravity = ObservationTermCfg(
+        func=mdp.projected_gravity, 
+        params={"asset_cfg": mdp.SceneEntityCfg(name="robot")}
     )
 
     _joint_pos = ObservationTermCfg(

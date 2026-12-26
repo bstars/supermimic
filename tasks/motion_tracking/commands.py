@@ -207,8 +207,6 @@ class MotionCommandTerm(CommandTerm):
         joint_vel = self._qdot_hist[frame_idx, 6:]    # [batch, num_future_frames, 29]
         return torch.cat([joint_pos, joint_vel], dim=-1)
 
-
-    @torch.no_grad()
     def compute_goal(self, motion: torch.Tensor, rob_root_pos_w: torch.Tensor, rob_root_quat_w: torch.Tensor, rel_pos:Literal["reference", "robot"] = "reference"):
         """
         Compute the goal input to the policy based on reference motion and robot root pose.

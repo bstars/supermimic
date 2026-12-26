@@ -75,7 +75,7 @@ class SuperMimic():
         # Proprioception observation
         #
         self.proprio_H = 5
-        self.proprio = self.obs["proprio"][:, None, :].repeat(1, self.proprio_H, 1) # [num_env, proprio_H, proprio_dim]
+        self.proprio_history = self.obs["proprio"][:, None, :].repeat(1, self.proprio_H, 1) # [num_env, proprio_H, proprio_dim]
         
 
         #
@@ -150,15 +150,15 @@ class SuperMimic():
             
             
             latent = self.motion_encoder(goal)
-            action = self.policy(latent, self.proprio)
+            action = self.policy(latent, self.proprio_history)
             # print(action.shape)
             next_obs, _, terminated, truncated, extras = self.env.step(action)
             self.buffer.append(self.obs, action, terminated, truncated)
 
             done = terminated | truncated
             newest = next_obs["proprio"][:, None, :]  # [num_envs, 1, proprio_dim]
-            history = torch.cat([self.proprio[:, 1:], newest], dim=1)
-            self.proprio = torch.where(done[:, None, None], newest, history)
+            history = torch.cat([self.proprio_history[:, 1:], newest], dim=1)
+            self.proprio_history = torch.where(done[:, None, None], newest, history)
             self.obs = next_obs
 
             # optional visualization
@@ -256,40 +256,91 @@ class SuperMimic():
         return loss.item()
 
 
-    def rollout_policy_train(
+    def rollout_pi_train(
         self, 
         full_state: torch.Tensor, 
         proprio_history: torch.Tensor, 
         sim_ctx: torch.Tensor,
-        motion_idx: torch.Tensor, 
-        time_steps: torch.Tensor
+        motion: torch.Tensor
     ):
 
         """
-        full_state: [batch, full_state_dim]
-        proprio_history: [batch, proprio_H, proprio_dim]
-        motion_idx: [batch,]
-        time_steps: [batch]
+        :param full_state: [batch, full_state_dim]
+        :param proprio_history: [batch, proprio_H, proprio_dim]
+        :param sim_ctx: [batch, sim_ctx_dim]
+        :param motion: [batch, 2]
+
+        :return full_state_traj: [T+1, batch, full_state_dim]
+        :return action_traj: [T, batch, action_dim]
+        :return truncated_traj: [T, batch]
         """
         batch_size, _ = full_state.shape
+        motion = motion.clone()
         current_full_state = full_state
         current_proprio_history = proprio_history
         full_state_traj = []
-        frame_idx_traj = []
-        truncated = [] # truncation due to motion termination
+        action_traj = []
+        truncated_traj = [] # truncation due to motion termination
 
         for _ in range(self.pi_training_H):
-            #
-            # assemble goal
-            #
-            frame_idx = self.motion_cmd_term.get_frame_idx(motion_idx, time_steps, include_future=True) # [batch, num_future_frames]
-            ref_pos = self.motion_cmd_term.ref_root_pos_w(frame_idx[:, 0]) # [batch, 3]
-            cmd = self.motion_cmd_term.compute_command(frame_idx) # [batch, ]
-            print(cmd.shape)
 
-            root_pos_w, root_quat_w, _, _, _, _ = self.dynamics.decompose_full_state(current_full_state)
+            #
+            # assemble goal and forward step with world model
+            #
+            rob_root_pos_w, rob_root_quat_w, _, _, _, _ = self.dynamics.decompose_full_state(current_full_state)
+            goal = self.motion_cmd_term.compute_goal(
+                motion, rob_root_pos_w, rob_root_quat_w
+            )
+            latent = self.motion_encoder(goal) # [batch, latent_dim]
+            action = self.policy(latent, current_proprio_history) # [batch, action_dim]
 
-    def train_policy(self):
+            current_rep_state = self.dynamics.full_to_rep(current_full_state) # [batch, rep_state_dim]
+            current_aux_state = self.dynamics.full_to_aux(current_full_state) # [batch, aux_state_dim]
+            next_rep_state, next_aux_state = self.dynamics_network(
+                current_rep_state, 
+                current_aux_state,
+                sim_ctx, 
+                action
+            )
+
+            next_full_state = self.dynamics.aux_rep_to_full(next_aux_state, next_rep_state) # [batch, full_state_dim]
+
+            # 
+            # Update
+            # 
+            truncated = self.motion_cmd_term.motion_finished(motion)
+            full_state_traj.append(current_full_state)
+            action_traj.append(action)
+            truncated_traj.append(truncated)
+
+            current_full_state = next_full_state
+            _, gravity, _, ang_vel, joint_pos, joint_vel = self.dynamics.decompose_rep_state(next_rep_state)
+
+            encoder_bias = sim_ctx[:, 4:]
+
+            next_proprio = torch.cat([
+                ang_vel,
+                gravity,
+                joint_pos - self.default_joint_pos + encoder_bias,
+                joint_vel - self.default_joint_vel,
+                action,
+            ], dim=-1)
+
+            current_proprio_history = torch.cat([
+                current_proprio_history[:, 1:, :],
+                next_proprio[:, None, :]
+            ], dim=1)
+            motion[:, 1] += (~truncated).long()
+
+        full_state_traj.append(current_full_state)
+
+        full_state_traj = torch.stack(full_state_traj, dim=0)
+        action_traj = torch.stack(action_traj, dim=0)
+        truncated_traj = torch.stack(truncated_traj, dim=0)
+        return full_state_traj, action_traj, truncated_traj
+
+
+    def train_pi(self):
         data, proprio_history = self.buffer.sample_starts(batch=self.pi_training_batch, proprio_H=self.proprio_H)
 
         # proprio_history [batch, proprio_H, proprio_dim]
@@ -297,8 +348,30 @@ class SuperMimic():
         sim_ctx = data["sim_ctx"] # [batch, sim_ctx_dim]
         motion = data["motion"] # [batch, 2]
 
-        self.rollout_policy_train(full_state, proprio_history, sim_ctx, motion[:, 0], motion[:, 1])
-        
+        full_state_traj, action_traj, truncated_traj = self.rollout_pi_train(full_state, proprio_history, sim_ctx, motion)
+        print(full_state_traj.shape, action_traj.shape, truncated_traj.shape)
+
+
+        #
+        # Intended structure
+        # TODO: Continue from here
+        #
+
+        # frame_idx = self.compute_frame_idx_traj(motion, truncated_traj)
+
+        # reward = self.compute_reward(
+        #     full_state_traj[1:],
+        #     action_traj,
+        #     proprio_history[:, -1, -self.action_dim:],
+        #     frame_idx,
+        # )  # [T, batch]
+
+        # term_prob = self.compute_term_prob(
+        #     full_state_traj[1:],
+        #     frame_idx,
+        # )  # [T, batch]
+
+        # loss = self.compute_pi_loss(reward, term_prob, truncated_traj)
 
     
     def train(self, iterations=1):
@@ -307,7 +380,7 @@ class SuperMimic():
         #
         # Initial data collection
         #
-        self.collect_data(640)
+        self.collect_data(64)
 
         # self.buffer.sample_starts(4, self.proprio_H)
 
@@ -318,19 +391,19 @@ class SuperMimic():
             # Train world model
             #
 
-            # wm_loss = self.train_wm()
-            # print(wm_loss)
+            wm_loss = self.train_wm()
+            print(wm_loss)
 
             #
             # Train policy
             # 
 
-            # self.train_policy()
+            self.train_pi()
 
 
 
 if __name__ == '__main__':
 
     # dummy test code
-    supermimic = SuperMimic(num_envs=4, device="cuda:0", debug_vis=True)
+    supermimic = SuperMimic(num_envs=4, device="cuda:0", debug_vis=False)
     supermimic.train(1)
