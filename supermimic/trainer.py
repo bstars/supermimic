@@ -59,7 +59,6 @@ class SuperMimic():
         self.sim_ctx_dim = self.obs['sim_ctx'].shape[1]
         self.action_dim = self.env.action_manager.total_action_dim
         self.proprio_dim = self.obs["proprio"].shape[-1]
-        self.motion_cmd_dim = self.motion_cmd_term._command.shape[-1]
         self.latent_dim = 32
 
 
@@ -103,7 +102,7 @@ class SuperMimic():
         #
         # Policy
         #
-        self.motion_encoder = Encoder(9 * num_future_frames + self.motion_cmd_dim, [512, 512], self.latent_dim).to(device)
+        self.motion_encoder = Encoder(num_future_frames * (9 + 29*2), [512, 512], self.latent_dim).to(device)
 
         self.policy = PolicyNetwork(
             latent_dim=self.latent_dim,
@@ -145,17 +144,11 @@ class SuperMimic():
 
             # assemble goal
             full_state = self.obs["full_state"]
-            rob_pos_w, rob_quat_w, _, _, _, _  = self.dynamics.decompose_full_state(full_state)
-            ref_pos_w = self.motion_cmd_term.ref_root_pos_w()
-            ref_quat_w = self.motion_cmd_term.ref_root_quat_w()
-            rel_pose = relative_pose(
-                ref_pos_w,
-                ref_quat_w,
-                rob_pos_w[:, None, :],
-                rob_quat_w[:, None, :].expand_as(ref_quat_w),
-            )  # [num_envs, num_future_frames, 9]
-
-            goal = torch.cat([rel_pose.flatten(1), self.motion_cmd_term.command], dim=-1)
+            motion = self.obs["motion"]
+            rob_root_pos_w, rob_root_quat_w, _, _, _, _  = self.dynamics.decompose_full_state(full_state)
+            goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w)
+            
+            
             latent = self.motion_encoder(goal)
             action = self.policy(latent, self.proprio)
             # print(action.shape)
@@ -314,30 +307,30 @@ class SuperMimic():
         #
         # Initial data collection
         #
-        self.collect_data(64)
+        self.collect_data(640)
 
         # self.buffer.sample_starts(4, self.proprio_H)
 
         for _ in range(iterations):
-
+            pass
 
             #
             # Train world model
             #
 
-            wm_loss = self.train_wm()
-            print(wm_loss)
+            # wm_loss = self.train_wm()
+            # print(wm_loss)
 
             #
             # Train policy
             # 
 
-            self.train_policy()
+            # self.train_policy()
 
 
 
 if __name__ == '__main__':
 
     # dummy test code
-    supermimic = SuperMimic(num_envs=4, device="cuda:0", debug_vis=False)
+    supermimic = SuperMimic(num_envs=4, device="cuda:0", debug_vis=True)
     supermimic.train(1)

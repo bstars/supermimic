@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import mujoco
 import copy
+from typing import Literal
 
 from dataclasses import dataclass, field
 from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
@@ -16,6 +17,7 @@ from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 
 import g1
+import utils
 
 """
 env.reset()
@@ -199,17 +201,64 @@ class MotionCommandTerm(CommandTerm):
     @torch.no_grad()
     def compute_command(self, frame_idx):
         """
-        :param frame_idx: [batch, ]
+        :param frame_idx: [batch, num_future_frames]
         """
         joint_pos = self._q_hist[frame_idx, 7:]       # [batch, num_future_frames, 29]
         joint_vel = self._qdot_hist[frame_idx, 6:]    # [batch, num_future_frames, 29]
-        return torch.cat([joint_pos, joint_vel], dim=-1).flatten(start_dim=1)
+        return torch.cat([joint_pos, joint_vel], dim=-1)
 
 
     @torch.no_grad()
-    def compute_goal(self, motion):
-        # TODO: Start from there
-        pass
+    def compute_goal(self, motion: torch.Tensor, rob_root_pos_w: torch.Tensor, rob_root_quat_w: torch.Tensor, rel_pos:Literal["reference", "robot"] = "reference"):
+        """
+        Compute the goal input to the policy based on reference motion and robot root pose.
+
+        :param motion: [batch, 2]
+            motion[:, 0] is the motion clip index
+            motion[:, 1] is the timestep within the motion clip
+        :param rob_root_pos_w: [batch, 3]
+        :param rob_root_quat_w: [batch, 4]
+        :param rel_pos: Origin used to compute relative position.
+            1. "reference": use the first reference position in the current goal window.
+            2. "robot": use the current robot root position.
+
+        Both relative position and relative orientation are expressed in robot frame
+        
+
+        In the official implementation
+            relative rotation is always expressed in robot frame
+            relative position is expressed in reference frame in "proprio" mode
+            relative position is expressed in robot frame in "robot" mode
+        But they assume knowing robot rotation anyway,
+
+        https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/representations.py#L346
+        https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/representations.py#L194-L204
+
+        :return: [batch, num_future_frames * (3+6+29+29)]
+        """
+        
+        frame_idx = self.get_frame_idx(motion, include_future=True) # [batch, num_future_frames]
+        ref_root_pos_w = self.ref_root_pos_w(frame_idx) # [batch, num_future_frames, 3]
+        ref_root_quat_w = self.ref_root_quat_w(frame_idx) # [batch, num_future_frames, 4]
+
+        if rel_pos == "reference":
+            origin_pos = ref_root_pos_w[:, :1, :] # [batch, 1, 3]
+        elif rel_pos == "robot":
+            origin_pos = rob_root_pos_w[:, None, :] # [batch, 1, 3]
+        else:
+            raise ValueError(f"Unknown rel_pos: {rel_pos}")
+        
+        rel_pose = utils.relative_pose(
+            ref_root_pos_w, 
+            ref_root_quat_w, 
+            origin_pos,
+            rob_root_quat_w[:, None, :].expand_as(ref_root_quat_w) # [batch, num_future_frames, 4]
+        ) # [batch, num_future_frames, 9]
+        ref_motion = self.compute_command(frame_idx) # [batch, num_future_frames, 29+29]
+
+        goal = torch.cat([rel_pose, ref_motion], dim=-1).flatten(start_dim=1)
+        return goal
+
 
 
 
