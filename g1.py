@@ -33,14 +33,6 @@ G1_END_EFFECTORS_BODY_NAMES = [
 G1_END_EFFECTORS_BODY_IDX = [4, 7, 10, 13] # the index of end-effectors in tracked bodies
 
 
-G1_TRACKED_BODY_IDS = [
-    16, 
-    1, 3, 5, 7, 9, 11, 13, 18, 20, 23, 25, 27, 30
-]
-
-
-G1_MJ_END_EFFECTOR_BODY_IDS = [7, 13, 23, 30]
-
 
 G1_JOINT_NAMES = [
     # pelvis position (3) + quaternion (4)

@@ -11,6 +11,15 @@ from tqdm import tqdm
 
 import g1
 
+"""
+# | Quantity         | Body origin         | CoM                |
+# |------------------|---------------------|--------------------|
+# | Position         | body_link_pos_w     | body_com_pos_w     |
+# | Quaternion       | body_link_quat_w    | body_com_quat_w    |
+# | Linear velocity  | body_link_lin_vel_w | body_com_lin_vel_w |
+# | Angular velocity | body_link_ang_vel_w | body_com_ang_vel_w |
+"""
+
 def visualize_frame(model, data, q_hist, fps, quaternion_convention="wxyz"):
     """
     :param q_hist: np.array, [num_frame, 36]
@@ -123,14 +132,15 @@ def extract_from_mujoco(model, data):
     vel_holder = np.zeros([6])
 
     # poses for bodies
-    for body_id in g1.G1_TRACKED_BODY_IDS:
+    for body_name in g1.G1_TRACKED_BODY_NAMES:
+        body_id = model.body(body_name).id
         body_pos = data.xpos[body_id].copy()
         body_quat = data.xquat[body_id].copy()
 
         mujoco.mj_objectVelocity(
             model,
             data,
-            mujoco.mjtObj.mjOBJ_BODY,
+            mujoco.mjtObj.mjOBJ_XBODY,
             body_id,
             vel_holder,
             0, # world-frame velocity
@@ -199,28 +209,28 @@ if __name__ == '__main__':
     Interpolate all motions
     And precompute the pose and velocity of each tracked body
     """
-    # os.makedirs(g1.LAFAN1_INTERPOLATED_PATH, exist_ok=True)
-    # folder = g1.LAFAN1_PATH
-    # for name in tqdm(os.listdir(folder), desc="Interpolating motions"):
-    #     path = os.path.join(folder, name)
-    #     if os.path.isfile(path):
+    os.makedirs(g1.LAFAN1_INTERPOLATED_PATH, exist_ok=True)
+    folder = g1.LAFAN1_PATH
+    for name in tqdm(os.listdir(folder), desc="Interpolating motions"):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
 
-    #         input_q_hist = np.genfromtxt(path, delimiter=",")
-    #         interpolated_q_hist, interpolated_qdot_hist = interpolate_frames(input_q_hist, g1.LAFAN1_FPS, g1.LAFAN1_INTERPOLATED_FPS)
+            input_q_hist = np.genfromtxt(path, delimiter=",")
+            interpolated_q_hist, interpolated_qdot_hist = interpolate_frames(input_q_hist, g1.LAFAN1_FPS, g1.LAFAN1_INTERPOLATED_FPS)
 
-    #         interpolated_poses_hist, interpolated_vels_hist = extract_from_frames(model, data, interpolated_q_hist, interpolated_qdot_hist)
+            interpolated_poses_hist, interpolated_vels_hist = extract_from_frames(model, data, interpolated_q_hist, interpolated_qdot_hist)
     
-    #         savemat(
-    #             os.path.join(g1.LAFAN1_INTERPOLATED_PATH, name)[:-4] + ".mat",
-    #             {
-    #                 "q_hist":interpolated_q_hist,
-    #                 "qdot_hist":interpolated_qdot_hist,
-    #                 "poses_hist":interpolated_poses_hist,
-    #                 "vels_hist":interpolated_vels_hist
-    #             }
-    #         )
+            savemat(
+                os.path.join(g1.LAFAN1_INTERPOLATED_PATH, name)[:-4] + ".mat",
+                {
+                    "q_hist":interpolated_q_hist,
+                    "qdot_hist":interpolated_qdot_hist,
+                    "poses_hist":interpolated_poses_hist,
+                    "vels_hist":interpolated_vels_hist
+                }
+            )
 
-    #         print( os.path.join(g1.LAFAN1_INTERPOLATED_PATH, name)[:-4] + ".mat" )
+            print( os.path.join(g1.LAFAN1_INTERPOLATED_PATH, name)[:-4] + ".mat" )
 
 
     """
