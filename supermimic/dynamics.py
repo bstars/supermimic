@@ -137,6 +137,16 @@ class GenCoordDynamics(nn.Module):
         _, _, joint_pos, _, _, joint_vel = self.decompose_full_state(full_state)
         return torch.cat([joint_pos, joint_vel], dim=-1)
 
+    def full_to_qpos_qvel(self, full_state: torch.Tensor):
+        """
+        Decompose to qpos and qvel.
+        Note that unlike mujoco convention, the angular velocity in qvel is in world frame instead of body frame
+        :return qpos: [root_pos_w, root_quat_w, joint_pos]
+        :return qvel: [root_lin_vel_w, root_ang_vel_w, joint_vel]
+
+        """
+        return full_state[..., :7+self.num_joints], full_state[..., 7+self.num_joints:]
+
     def aux_rep_to_full(self, aux_state: torch.Tensor, rep_state: torch.Tensor):
         """
         :param aux_state: [..., aux_state_dim]

@@ -11,6 +11,57 @@ from mjlab.utils.lab_api.math import quat_apply, quat_from_angle_axis, quat_mul
 
 """
 In MuJoCo, a joint is defined inside the child body and specifies its motion relative to its parent.
+
+When two bodies are connected by multiple joints (), it works as a chain:
+
+  ● P : Parent body (fixed)
+  ● C : Child body (moving)
+  ⊗ A : First hinge joint
+  ⊗ B : Second hinge joint
+  --- : Conceptual kinematic connection
+
+-----------------------------------------------------------------------------
+Step 1: Initial configuration (q_A = 0°, q_B = 0°)
+-----------------------------------------------------------------------------
+
+      ⊗ A----------⊗ B----------● C
+    (0,0)        (1,0)        (2,0)
+      |
+      |
+      ● P
+    (0,-1)
+
+-----------------------------------------------------------------------------
+Step 2: Rotate around A by +90° (q_A = 90°, q_B = 0°)
+-----------------------------------------------------------------------------
+
+      ● C (0,2)
+      |
+      |
+      ⊗ B (0,1)
+      |
+      |
+      ⊗ A (0,0)
+      |
+      |
+      ● P (0,-1)
+
+  Joint A rotates everything downstream, including joint B and body C.
+
+-----------------------------------------------------------------------------
+Step 3: Rotate around B by -90° (q_A = 90°, q_B = -90°)
+-----------------------------------------------------------------------------
+
+      ⊗ B----------● C
+    (0,1)        (1,1)
+      |
+      |
+      ⊗ A (0,0)
+      |
+      |
+      ● P (0,-1)
+
+After step 3, the pivot position of joint A relative to body C has changed !
 """
 
 class ForwardKinematics(nn.Module):
@@ -177,9 +228,9 @@ class ForwardKinematics(nn.Module):
         quat = qpos[..., 3:7]   # [..., 4]
         angle = qpos[..., self.joint_qpos_addr] # [..., num_robot_joints]
 
-        vel = qpos[..., 0:3]    # [..., 3]
-        omega = qpos[..., 3:7]   # [..., 4]
-        speed = qpos[..., self.joint_qvel_addr] # [..., num_robot_joints]
+        vel = qvel[..., 0:3]    # [..., 3]
+        omega = qvel[..., 3:6]   # [..., 3]
+        speed = qvel[..., self.joint_qvel_addr] # [..., num_robot_joints]
 
         #
         # Initialize root state
@@ -188,38 +239,86 @@ class ForwardKinematics(nn.Module):
         states = [(pos, quat, vel, omega)]
 
         #
-        # Joint position and velocity
+        # Joint rotation and velocity and current joint configuration
         #
-        joint_quat = quat_from_angle_axis(
-            angle - self.joint_ref,  # [..., num_robot_joints]
-            self.joint_axis_pf[None, ...]   # [1, num_robot_joints, 3]
-        ) # [..., num_robot_joints, 3]
+        angle = angle - self.joint_ref
+        delta = quat_from_angle_axis(
+            angle, # [..., num_robot_joints]
+            self.joint_axis_pf.expand(*angle.shape, -1) # [..., num_robot_joints, 3]
+        ) # [..., num_robot_joints, 4]
 
-        joint_omega = speed[..., None] * self.joint_axis_pf # [..., num_joints, 3]
+        joint_quat = quat_mul(
+            delta, # [..., num_robot_joints, 4]
+            self.joint_quat_pf.expand(*delta.shape) # [..., num_robot_joints, 4]
+        ) # [..., num_robot_joints, 4]
+
+        joint_omega = speed[..., None] * self.joint_axis_pf # [..., num_robot_joints, 3]
 
 
         #
-        # Forward kinematics in world frame
+        # Forworld kinematics in world frame
         #
-
         for row in range(1, len(self.body_order)):
+
+            #
+            # initialize from parent body state
+            #
             parent = self.parent_rows[row]
             pos, quat, vel, omega = states[parent]
+
+            #
+            # Parent body -> 1st joint -> 2nd joint -> ... -> Nth joint
+            #
             cols = self.joint_cols[row]
-
-            #
-            # Parent body -> Joint 1 -> ... -> Joint N
-            #
-
             for col in cols:
 
-                pass 
-                # TODO: continue from hre
+                # previous frame origin -> current joint pivot
+                offset = quat_apply(
+                    quat, # [..., 4]
+                    self.joint_offset_pf[col].expand_as(pos) # [..., 3]
+                )
+
+                # joint pivot position and linear velocity
+                pos = pos + offset
+                vel = vel + torch.linalg.cross(omega, offset)
 
 
-        
+                # joint frame orientation and angular velocity
+                omega = omega + quat_apply(quat, joint_omega[..., col, :]) # [..., 3]
+                quat = quat_mul(quat, joint_quat[..., col, :]) # [..., 4]
 
+            #
+            # Nth joint -> Child body
+            #
+            offset = quat_apply(
+                quat, # [..., 4]
+                self.body_offset_pf[row].expand_as(pos) # [..., 3]
+            )
+            # child body origin position and linear velocity
+            pos = pos + offset
+            vel = vel + torch.linalg.cross(omega, offset)
 
+            # child body orientation and angular velocity, angular velocity does not need computation
+            # The child body is rigidly attached to either the last joint frame
+            # or the parent body frame (if there are no joints), so it shares
+            # the same world-frame angular velocity as the previous frame,
+            # even if their orientations differ.
+            quat = quat_mul(
+                quat, # [..., 4]
+                self.body_quat_pf[row].expand_as(quat),
+            )
+
+            # Save child body state
+            states.append((pos, quat, vel, omega))
+
+        #
+        # Collect tracked body states
+        #
+        selected = [states[row] for row in self.output_rows]
+
+        pos, quat, vel, omega = [ torch.stack(x, dim=-2) for x in zip(*selected) ]
+
+        return pos, quat, vel, omega
 
         
 
@@ -255,7 +354,7 @@ if __name__ == "__main__":
     motion = "walk1_subject2"
     path = os.path.join(g1.LAFAN1_INTERPOLATED_PATH, motion+".mat")
     mat = loadmat(path)
-    start_frame, end_frame = 500, 1000
+    start_frame, end_frame = 500, 4000
     q_hist, qdot_hist, poses_hist, vels_hist = mat["q_hist"], mat["qdot_hist"], mat["poses_hist"], mat["vels_hist"]
     q_hist = mat["q_hist"][start_frame:end_frame]
     qdot_hist = mat["qdot_hist"][start_frame:end_frame]
@@ -272,4 +371,10 @@ if __name__ == "__main__":
 
     print(q_hist.shape, qdot_hist.shape, poses_hist.shape, vels_hist.shape)
 
-    fk(q_hist, qdot_hist)
+    body_pos_pred, body_quat_pred, body_lin_vel_pred, body_ang_vel_pred = fk(q_hist, qdot_hist)
+    print(
+        torch.max(torch.abs(body_pos_pred - poses_hist[..., 0:3])).item(),
+        torch.max(torch.abs(body_quat_pred - poses_hist[..., 3:7])).item(),
+        torch.max(torch.abs(body_lin_vel_pred - vels_hist[..., 0:3])).item(),
+        torch.max(torch.abs(body_ang_vel_pred - vels_hist[..., 3:6])).item()
+    )

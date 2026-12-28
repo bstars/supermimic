@@ -11,6 +11,7 @@ from tasks.motion_tracking.commands import MotionCommandTerm
 from supermimic.policy import PolicyNetwork, Encoder
 from supermimic.dynamics import GenCoordDynamics, DynamicsNetwork
 from supermimic.storage import Buffer
+from supermimic.kinematics import ForwardKinematics
 from utils import relative_pose
 
 import g1
@@ -111,6 +112,21 @@ class SuperMimic():
             hidden_dims=[1024, 1024],
             action_dim=self.action_dim
         ).to(device)
+
+        #
+        # Forward kinematics
+        #
+        self.fk = ForwardKinematics(
+            self.env.sim.mj_model,
+            body_names=g1.G1_TRACKED_BODY_NAMES,
+            namespace="robot"
+        ).to(device)
+
+        self.fk = torch.compile(
+            self.fk,
+            fullgraph=True,
+            dynamic=False,
+        )
 
         #
         # Dynamics
@@ -217,10 +233,10 @@ class SuperMimic():
     def train_wm(self):
         data = self.buffer.sample_segments(self.wm_training_batch, self.wm_training_H)
         full_state_true = data["full_state"] # [H, batch, full_state_dim]
-        action = data["action"] # [H, batch, action_dim]
-        sim_ctx = data["sim_ctx"] # [H, batch, ctx_dim]
-        terminated = data["terminated"] # [H, batch]
-        truncated = data["truncated"] # [H, batch]
+        action = data["action"]             # [H, batch, action_dim]
+        sim_ctx = data["sim_ctx"]           # [H, batch, ctx_dim]
+        terminated = data["terminated"]     # [H, batch]
+        truncated = data["truncated"]       # [H, batch]
         dones = torch.logical_or(terminated, truncated)
 
         full_state_pred = self.rollout_wm_train(full_state_true, action, sim_ctx, dones) # [H, batch, full_state_dim]
@@ -345,13 +361,22 @@ class SuperMimic():
 
         # proprio_history [batch, proprio_H, proprio_dim]
         full_state = data["full_state"] # [batch, full_state_dim]
-        sim_ctx = data["sim_ctx"] # [batch, sim_ctx_dim]
-        motion = data["motion"] # [batch, 2]
+        sim_ctx = data["sim_ctx"]       # [batch, sim_ctx_dim]
+        motion = data["motion"]         # [batch, 2]
 
         full_state_traj, action_traj, truncated_traj = self.rollout_pi_train(full_state, proprio_history, sim_ctx, motion)
-        print(full_state_traj.shape, action_traj.shape, truncated_traj.shape)
+        qpos_traj, qvel_traj = self.dynamics.full_to_qpos_qvel(full_state_traj)
 
+        #
+        # body_pos_w_pred:      [T+1, batch, num_tracked_body, 3]
+        # body_quat_w_pred:     [T+1, batch, num_tracked_body, 4]
+        # body_lin_vel_w_pred:  [T+1, batch, num_tracked_body, 3]
+        # body_ang_vel_w_pred:  [T+1, batch, num_tracked_body, 3]
+        #
+        body_pos_w_pred, body_quat_w_pred, body_lin_vel_w_pred, body_ang_vel_w_pred = self.fk(qpos_traj, qvel_traj)
+        print(body_quat_w_pred.shape, body_lin_vel_w_pred.shape, body_ang_vel_w_pred.shape)
 
+        
         #
         # Intended structure
         # TODO: Continue from here
