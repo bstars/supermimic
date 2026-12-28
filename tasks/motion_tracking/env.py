@@ -13,6 +13,7 @@ import tasks.motion_tracking.scene as mt_scene
 import tasks.motion_tracking.commands as mt_commands
 import tasks.motion_tracking.observations as mt_observations
 import tasks.motion_tracking.actions as mt_actions
+import tasks.motion_tracking.rewards as mt_rewards
 import tasks.motion_tracking.terminations as mt_terminations
 
 def make_env_cfg(
@@ -37,6 +38,7 @@ def make_env_cfg(
     )
     observations = mt_observations.make_observations_cfg()
     actions = mt_actions.make_actions_cfg()
+    rewards = mt_rewards.make_rewards_cfg()
     terminations = mt_terminations.make_termination_cfg()
 
     sim = SimulationCfg(
@@ -61,6 +63,7 @@ def make_env_cfg(
         commands=commands,
         observations=observations,
         actions=actions,
+        rewards=rewards,
         terminations=terminations,
         sim=sim,
         decimation=decimation,
@@ -105,7 +108,8 @@ def run_env(num_steps=100, enable_viewer=False):
             # Replace action here with your policy's output.
             obs, reward, terminated, truncated, extras = env.step(action)
             # print(f"Step {step}: {list(obs.keys())}, {reward}")
-            print(obs["full_state"].shape, obs["sim_ctx"].shape, obs["motion"].shape)
+            # print(obs["full_state"].shape, obs["sim_ctx"].shape, obs["motion"].shape)
+            print(reward)
             # print(obs.shape)
 
             if viewer is not None:

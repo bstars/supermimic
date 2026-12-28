@@ -4,7 +4,7 @@ from torch import nn
 from mjlab.viewer import ViserPlayViewer
 from mjlab.envs import ManagerBasedRlEnvCfg, ManagerBasedRlEnv
 from tensordict import TensorDict
-from mjlab.utils.lab_api.math import quat_inv, quat_conjugate, quat_mul, axis_angle_from_quat
+from mjlab.utils.lab_api.math import quat_inv, quat_conjugate, quat_mul, axis_angle_from_quat, yaw_quat, quat_apply
 
 from tasks.motion_tracking.env import make_env_cfg
 from tasks.motion_tracking.commands import MotionCommandTerm
@@ -54,13 +54,14 @@ class SuperMimic():
             self.viewer.setup()
 
         #
-        # constants
+        # Constants
         #
         self.device = device
         self.sim_ctx_dim = self.obs['sim_ctx'].shape[1]
         self.action_dim = self.env.action_manager.total_action_dim
         self.proprio_dim = self.obs["proprio"].shape[-1]
         self.latent_dim = 32
+        self.num_tracked_bodies = len(g1.G1_TRACKED_BODY_NAMES)
 
 
         action_term = self.env.action_manager.get_term("joint_pos")
@@ -104,7 +105,6 @@ class SuperMimic():
         # Policy
         #
         self.motion_encoder = Encoder(num_future_frames * (9 + 29*2), [512, 512], self.latent_dim).to(device)
-
         self.policy = PolicyNetwork(
             latent_dim=self.latent_dim,
             proprio_H=self.proprio_H,
@@ -270,7 +270,6 @@ class SuperMimic():
         loss.backward()
         self.wm_optimizer.step()
         return loss.item()
-
 
     def rollout_pi_train(
         self, 
