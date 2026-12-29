@@ -45,6 +45,9 @@ def motion_finished(env: ManagerBasedRlEnv, command_name: str):
 
 #
 # TerminationCfg
+# 
+# SuperMimic does not consider end-effector
+# https://github.com/HybridRobotics/supermimic/blob/9de62fb7f905fbe9510e0a18256cd39c945c66d5/src/supermimic/tasks/env_cfgs.py#L178
 #
 def make_termination_cfg():
 

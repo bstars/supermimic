@@ -14,8 +14,9 @@ from supermimic.storage import Buffer
 from supermimic.kinematics import ForwardKinematics
 from utils import relative_pose
 
-import g1
 
+import g1
+import tasks.motion_tracking.rewards as mt_rewards
 
 
 class SuperMimic():
@@ -72,6 +73,7 @@ class SuperMimic():
         joint_ids, _ = robot.find_joints(g1.G1_JOINT_NAMES, preserve_order=True)
         self.default_joint_pos = robot.data.default_joint_pos[0, joint_ids].clone()
         self.default_joint_vel = robot.data.default_joint_vel[0, joint_ids].clone()
+        self.soft_joint_pos_limits = robot.data.soft_joint_pos_limits[0, joint_ids].clone()
 
         #
         # Proprioception observation
@@ -122,11 +124,11 @@ class SuperMimic():
             namespace="robot"
         ).to(device)
 
-        self.fk = torch.compile(
-            self.fk,
-            fullgraph=True,
-            dynamic=False,
-        )
+        # self.fk = torch.compile(
+        #     self.fk,
+        #     fullgraph=True,
+        #     dynamic=False,
+        # ) # disable compile for debugging
 
         #
         # Dynamics
@@ -186,7 +188,6 @@ class SuperMimic():
                 if remaining > 0:
                     time.sleep(remaining)
             
-
     def rollout_wm_train(
         self,
         full_state: torch.Tensor,
@@ -303,9 +304,7 @@ class SuperMimic():
             # assemble goal and forward step with world model
             #
             rob_root_pos_w, rob_root_quat_w, _, _, _, _ = self.dynamics.decompose_full_state(current_full_state)
-            goal = self.motion_cmd_term.compute_goal(
-                motion, rob_root_pos_w, rob_root_quat_w
-            )
+            goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w)
             latent = self.motion_encoder(goal) # [batch, latent_dim]
             action = self.policy(latent, current_proprio_history) # [batch, action_dim]
 
@@ -354,6 +353,80 @@ class SuperMimic():
         truncated_traj = torch.stack(truncated_traj, dim=0)
         return full_state_traj, action_traj, truncated_traj
 
+    def compute_reward_and_termination_prob(
+        self,
+        full_state_traj: torch.Tensor,
+        prev_action: torch.Tensor,
+        action_traj: torch.Tensor,
+        truncated_traj: torch.Tensor,
+        ref_frame_idx: torch.Tensor
+    ):  
+        """
+        :param full_state_traj: [pi_training_H+1, batch, full_state_dim]
+        :param prev_action:     [batch, action_dim]
+        :action_traj:           [pi_training_H, batch, action_dim]
+        :truncated_traj:        [pi_training_H, batch, action_dim]
+        :ref_frame_idx:         [pi_training_H, batch]
+        """
+        #
+        # qpos_traj:        [pi_training_H+1, batch, num_tracked_body, qpos_dim]
+        # qvel_traj:        [pi_training_H+1, batch, num_tracked_body, qvels_dim]
+        #
+        # rob_body_pos_w:       [pi_training_H, batch, num_tracked_body, 3]
+        # rob_body_quat_w:      [pi_training_H, batch, num_tracked_body, 4]
+        # rob_body_lin_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
+        # rob_body_ang_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
+        #
+        qpos_traj, qvel_traj = self.dynamics.full_to_qpos_qvel(full_state_traj)
+        rob_body_pos_w, rob_body_quat_w, rob_body_lin_vel_w, rob_body_ang_vel_w = self.fk(qpos_traj[1:], qvel_traj[1:])
+
+
+        #
+        # ref_body_pos_w:       [pi_training_H, batch, num_tracked_body, 3]
+        # ref_body_quat_w:      [pi_training_H, batch, num_tracked_body, 4]
+        # ref_body_lin_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
+        # ref_body_ang_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
+        #
+        ref_body_pos_w = self.motion_cmd_term.ref_body_pos_w(ref_frame_idx)
+        ref_body_quat_w = self.motion_cmd_term.ref_body_quat_w(ref_frame_idx)
+        ref_body_lin_vel_w = self.motion_cmd_term.ref_body_lin_vel_w(ref_frame_idx)
+        ref_body_ang_vel_w = self.motion_cmd_term.ref_body_ang_vel_w(ref_frame_idx)
+
+
+        #
+        # Reward computation
+        #
+        motion_reward = mt_rewards.compute_tracking_reward(
+            ref_body_pos_w,
+            ref_body_quat_w,
+            ref_body_lin_vel_w,
+            ref_body_ang_vel_w,
+
+            rob_body_pos_w, # note that we already subtracted env_origins in observation.py full state observation
+            rob_body_quat_w,
+            rob_body_lin_vel_w,
+            rob_body_ang_vel_w
+        ) # [pi_training_H, batch]
+
+        action_traj = torch.cat([prev_action[None, :, :], action_traj], dim=0) # [pi_training_H+1, batch, action_dim]
+        action_rate_l2 = torch.sum( (action_traj[1:] - action_traj[:-1])**2, dim=-1) # [pi_training_H, batch]
+
+        joint_pos = qpos_traj[1:, :, 7:]  # [pi_training_H, batch, num_joints]
+        lo, hi = self.soft_joint_pos_limits.unbind(dim=-1)
+        joint_limit = torch.sum(
+            (lo - joint_pos).clamp(min=0) + (joint_pos - hi).clamp(min=0),
+            dim=-1
+        )  # [pi_training_H, batch]
+
+        rewards = reward = self.env.step_dt * (motion_reward - 0.1 * action_rate_l2 - 2.0 * joint_limit) # [pi_training_H, batch]
+
+        #
+        # Termination probability computation
+        #
+
+        # TODO: continue from here
+        
+        
 
     def train_pi(self):
         data, proprio_history = self.buffer.sample_starts(batch=self.pi_training_batch, proprio_H=self.proprio_H)
@@ -362,41 +435,33 @@ class SuperMimic():
         full_state = data["full_state"] # [batch, full_state_dim]
         sim_ctx = data["sim_ctx"]       # [batch, sim_ctx_dim]
         motion = data["motion"]         # [batch, 2]
+        prev_action = proprio_history[:, -1, -self.action_dim:] # [batch, action_dim], used for reward computation
 
+
+        #
+        # Rollout imagined trajectory
+        # full_state_traj:  [pi_training_H+1, batch, full_state_dim]
+        # action_traj:      [pi_training_H, batch, action_dim]
+        # truncated_traj:   [pi_training_H, batch]
+        #
         full_state_traj, action_traj, truncated_traj = self.rollout_pi_train(full_state, proprio_history, sim_ctx, motion)
-        qpos_traj, qvel_traj = self.dynamics.full_to_qpos_qvel(full_state_traj)
+        
 
         #
-        # body_pos_w_pred:      [T+1, batch, num_tracked_body, 3]
-        # body_quat_w_pred:     [T+1, batch, num_tracked_body, 4]
-        # body_lin_vel_w_pred:  [T+1, batch, num_tracked_body, 3]
-        # body_ang_vel_w_pred:  [T+1, batch, num_tracked_body, 3]
+        # Compute reward and termination using imagined trajectory
         #
-        body_pos_w_pred, body_quat_w_pred, body_lin_vel_w_pred, body_ang_vel_w_pred = self.fk(qpos_traj, qvel_traj)
-        print(body_quat_w_pred.shape, body_lin_vel_w_pred.shape, body_ang_vel_w_pred.shape)
+        ref_frame_idx = self.motion_cmd_term.get_frame_idx(motion, include_future=False) # [batch]
+        ref_frame_idx = ref_frame_idx[:, None] + torch.arange(0, self.pi_training_H, dtype=torch.long, device=self.device)[None, :] # [batch, pi_training_H]
+
+        self.compute_reward_and_termination_prob(
+            full_state_traj,
+            prev_action,
+            action_traj,
+            truncated_traj,
+            ref_frame_idx.T
+        )
 
         
-        #
-        # Intended structure
-        # TODO: Continue from here
-        #
-
-        # frame_idx = self.compute_frame_idx_traj(motion, truncated_traj)
-
-        # reward = self.compute_reward(
-        #     full_state_traj[1:],
-        #     action_traj,
-        #     proprio_history[:, -1, -self.action_dim:],
-        #     frame_idx,
-        # )  # [T, batch]
-
-        # term_prob = self.compute_term_prob(
-        #     full_state_traj[1:],
-        #     frame_idx,
-        # )  # [T, batch]
-
-        # loss = self.compute_pi_loss(reward, term_prob, truncated_traj)
-
     
     def train(self, iterations=1):
 
