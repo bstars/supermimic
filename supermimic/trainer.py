@@ -8,7 +8,7 @@ from mjlab.utils.lab_api.math import quat_inv, quat_conjugate, quat_mul, axis_an
 
 from tasks.motion_tracking.env import make_env_cfg
 from tasks.motion_tracking.commands import MotionCommandTerm
-from supermimic.policy import PolicyNetwork, Encoder
+from supermimic.actor_critic import PolicyNetwork, Encoder, CriticNetwork
 from supermimic.dynamics import GenCoordDynamics, DynamicsNetwork
 from supermimic.storage import Buffer
 from supermimic.kinematics import ForwardKinematics
@@ -21,19 +21,16 @@ import tasks.motion_tracking.rewards as mt_rewards
 
 class SuperMimic():
     """
-    
-    Policy input is proprioception history, each containing:
-        [root_ang_vel_b, projected_gravity, rel_joint_pos, rel_joint_vel, prev_action]
-    
+    Each actor update requires a fresh imagined rollout. The critic reuses that rollout for 20 gradient updates.
     """
     def __init__(self, num_envs, device="cuda:0", debug_vis=False):
-        num_future_frames = 5
+        num_future_frames = 10
         cfg = make_env_cfg(
             num_envs=num_envs,
             env_spacing=2.0,
             motions=["walk1_subject1"],
             num_future_frames=num_future_frames,
-            num_future_spacing=10,
+            num_future_spacing=5,
             data_num_frames=2000,
             debug_vis=debug_vis
         )
@@ -62,12 +59,18 @@ class SuperMimic():
         self.action_dim = self.env.action_manager.total_action_dim
         self.proprio_dim = self.obs["proprio"].shape[-1]
         self.latent_dim = 32
+        self.goal_dim = self.motion_cmd_term.goal_dim
         self.num_tracked_bodies = len(g1.G1_TRACKED_BODY_NAMES)
+        self.gamma = 0.99
+        self.max_reward = 5 * self.env.step_dt
+        self.max_value = self.max_reward / (1.0 - self.gamma) 
+        # https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/learners/policy_learner.py#L147-L168
 
 
         action_term = self.env.action_manager.get_term("joint_pos")
         self.action_offset = action_term._offset[0].clone()
         self.action_scale = action_term.scale[0].clone()
+        
 
         robot = self.env.scene["robot"]
         joint_ids, _ = robot.find_joints(g1.G1_JOINT_NAMES, preserve_order=True)
@@ -103,17 +106,60 @@ class SuperMimic():
             device=device
         )
 
+        # 
+        # Dynamics
         #
-        # Policy
+        self.dynamics = GenCoordDynamics(
+            num_joints=29, 
+            dt=self.env.step_dt, 
+            decimation=self.env.cfg.decimation
+        )
+
+        self.dynamics_network = DynamicsNetwork(
+            self.dynamics,
+            action_dim=self.action_dim,
+            sim_ctx_dim=self.sim_ctx_dim,
+            action_offset=self.action_offset,
+            action_scale=self.action_scale,
+            hidden_dims=[1024, 1024, 1024],
+            device=self.device,
+        ).to(self.device)
+
+        self.wm_optimizer = torch.optim.Adam(self.dynamics_network.parameters(), lr=3e-4, weight_decay=1e-3)
+
         #
-        self.motion_encoder = Encoder(num_future_frames * (9 + 29*2), [512, 512], self.latent_dim).to(device)
+        # Actor
+        #
+        self.motion_encoder = Encoder(num_future_frames * (9 + 29*2), [1024, 512, 256, 128], self.latent_dim).to(device)
         self.policy = PolicyNetwork(
             latent_dim=self.latent_dim,
             proprio_H=self.proprio_H,
             proprio_dim=self.proprio_dim,
-            hidden_dims=[1024, 1024],
+            hidden_dims=[1024, 512, 256, 128],
             action_dim=self.action_dim
         ).to(device)
+
+        self.pi_params = [
+            *self.policy.parameters(),
+            *self.motion_encoder.parameters(),
+        ]
+
+        self.pi_optimizer = torch.optim.Adam(
+            self.pi_params,
+            lr=3e-4,
+            weight_decay=1e-3
+        )
+
+        #
+        # Critic
+        #
+        self.critic = CriticNetwork(
+            self.goal_dim,
+            self.dynamics.rep_state_dim,
+            self.sim_ctx_dim,
+            hidden_dims=[1024, 256, 128]
+        ).to(device)
+        self.v_optimizer =  torch.optim.Adam(self.critic.parameters(), lr=3e-4, weight_decay=1e-3)
 
         #
         # Forward kinematics
@@ -130,27 +176,6 @@ class SuperMimic():
         #     dynamic=False,
         # ) # disable compile for debugging
 
-        #
-        # Dynamics
-        #
-        self.dynamics = GenCoordDynamics(
-            num_joints=29, 
-            dt=self.env.step_dt, 
-            decimation=self.env.cfg.decimation
-        )
-
-        self.dynamics_network = DynamicsNetwork(
-            self.dynamics,
-            action_dim=self.action_dim,
-            sim_ctx_dim=self.sim_ctx_dim,
-            action_offset=self.action_offset,
-            action_scale=self.action_scale,
-            device=self.device,
-        ).to(self.device)
-
-        self.wm_optimizer = torch.optim.Adam(
-            self.dynamics_network.parameters(), lr=3e-4, weight_decay=1e-3
-        )
 
 
     @torch.no_grad()
@@ -267,8 +292,14 @@ class SuperMimic():
         loss =(loss_per_step * valid).sum() / valid.sum().clamp_min(1)
 
 
-        self.wm_optimizer.zero_grad()
+        self.wm_optimizer.zero_grad(set_to_none=True)
         loss.backward()
+
+        nn.utils.clip_grad_norm_(
+            self.dynamics_network.parameters(),
+            max_norm=1.0,
+        )
+
         self.wm_optimizer.step()
         return loss.item()
 
@@ -301,13 +332,16 @@ class SuperMimic():
         for _ in range(self.pi_training_H):
 
             #
-            # assemble goal and forward step with world model
+            # Actor computation
             #
             rob_root_pos_w, rob_root_quat_w, _, _, _, _ = self.dynamics.decompose_full_state(current_full_state)
             goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w)
             latent = self.motion_encoder(goal) # [batch, latent_dim]
             action = self.policy(latent, current_proprio_history) # [batch, action_dim]
 
+            #
+            # Forward simulate world model
+            #
             current_rep_state = self.dynamics.full_to_rep(current_full_state) # [batch, rep_state_dim]
             current_aux_state = self.dynamics.full_to_aux(current_full_state) # [batch, aux_state_dim]
             next_rep_state, next_aux_state = self.dynamics_network(
@@ -353,32 +387,45 @@ class SuperMimic():
         truncated_traj = torch.stack(truncated_traj, dim=0)
         return full_state_traj, action_traj, truncated_traj
 
-    def compute_reward_and_termination_prob(
+    def compute_pi_training_targets(
         self,
         full_state_traj: torch.Tensor,
+        sim_ctx: torch.Tensor, 
         prev_action: torch.Tensor,
         action_traj: torch.Tensor,
+        motion: torch.Tensor,
         truncated_traj: torch.Tensor,
-        ref_frame_idx: torch.Tensor
+        height_threshold: float = 0.25,
+        tilt_threshold: float = 0.8,
+        softness: float = 0.05,
     ):  
         """
         :param full_state_traj: [pi_training_H+1, batch, full_state_dim]
+        :param sim_ctx:         [batch, sim_ctx_dim]
         :param prev_action:     [batch, action_dim]
         :action_traj:           [pi_training_H, batch, action_dim]
-        :truncated_traj:        [pi_training_H, batch, action_dim]
-        :ref_frame_idx:         [pi_training_H, batch]
+        :motion:                [batch, 2]
+        :truncated_traj:        [pi_training_H, batch]
+
+        :return pi_return,                      [batch]
+        :return critic_goal[:-1].detach(),      [pi_training_H, batch, goal_dim]
+        :return rep_state_traj[:-1].detach(),   [pi_training_H, batch, rep_state_dim]
+        :return value_targets,                  [pi_training_H, batch]
+        :return valid,                          [pi_training_H, batch]
+
+        
         """
         #
         # qpos_traj:        [pi_training_H+1, batch, num_tracked_body, qpos_dim]
         # qvel_traj:        [pi_training_H+1, batch, num_tracked_body, qvels_dim]
         #
-        # rob_body_pos_w:       [pi_training_H, batch, num_tracked_body, 3]
-        # rob_body_quat_w:      [pi_training_H, batch, num_tracked_body, 4]
-        # rob_body_lin_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
-        # rob_body_ang_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
+        # rob_body_pos_w:       [pi_training_H+1, batch, num_tracked_body, 3]
+        # rob_body_quat_w:      [pi_training_H+1, batch, num_tracked_body, 4]
+        # rob_body_lin_vel_w:   [pi_training_H+1, batch, num_tracked_body, 3]
+        # rob_body_ang_vel_w:   [pi_training_H+1, batch, num_tracked_body, 3]
         #
         qpos_traj, qvel_traj = self.dynamics.full_to_qpos_qvel(full_state_traj)
-        rob_body_pos_w, rob_body_quat_w, rob_body_lin_vel_w, rob_body_ang_vel_w = self.fk(qpos_traj[1:], qvel_traj[1:])
+        rob_body_pos_w, rob_body_quat_w, rob_body_lin_vel_w, rob_body_ang_vel_w = self.fk(qpos_traj, qvel_traj)
 
 
         #
@@ -387,6 +434,11 @@ class SuperMimic():
         # ref_body_lin_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
         # ref_body_ang_vel_w:   [pi_training_H, batch, num_tracked_body, 3]
         #
+        ref_frame_idx = self.motion_cmd_term.get_frame_idx(motion, include_future=False) # [batch]
+        ref_frame_idx = ref_frame_idx[:, None] + torch.arange(0, self.pi_training_H, dtype=torch.long, device=self.device)[None, :] # [batch, pi_training_H]
+        ref_frame_idx = ref_frame_idx.T # [batch, pi_training_H]
+        ref_frame_idx[1:].masked_fill_(truncated_traj[:-1], 0) # prevent command out of boundary for truncated trajectory
+
         ref_body_pos_w = self.motion_cmd_term.ref_body_pos_w(ref_frame_idx)
         ref_body_quat_w = self.motion_cmd_term.ref_body_quat_w(ref_frame_idx)
         ref_body_lin_vel_w = self.motion_cmd_term.ref_body_lin_vel_w(ref_frame_idx)
@@ -402,10 +454,10 @@ class SuperMimic():
             ref_body_lin_vel_w,
             ref_body_ang_vel_w,
 
-            rob_body_pos_w, # note that we already subtracted env_origins in observation.py full state observation
-            rob_body_quat_w,
-            rob_body_lin_vel_w,
-            rob_body_ang_vel_w
+            rob_body_pos_w[1:], # note that we already subtracted env_origins in observation.py full state observation
+            rob_body_quat_w[1:],
+            rob_body_lin_vel_w[1:],
+            rob_body_ang_vel_w[1:]
         ) # [pi_training_H, batch]
 
         action_traj = torch.cat([prev_action[None, :, :], action_traj], dim=0) # [pi_training_H+1, batch, action_dim]
@@ -418,15 +470,109 @@ class SuperMimic():
             dim=-1
         )  # [pi_training_H, batch]
 
-        rewards = reward = self.env.step_dt * (motion_reward - 0.1 * action_rate_l2 - 2.0 * joint_limit) # [pi_training_H, batch]
+        rewards = self.env.step_dt * (motion_reward - 0.1 * action_rate_l2 - 2.0 * joint_limit) # [pi_training_H, batch]
 
         #
         # Termination probability computation
         #
+        # Compute the z-component of projected gravity in the anchor body frame.
+        #
+        # Given a unit quaternion q = (w, x, y, z), the body-to-world
+        # rotation matrix is:
+        #
+        #        [ 1-2(y²+z²)   2(xy-wz)     2(xz+wy)   ]
+        # R(q) = [ 2(xy+wz)     1-2(x²+z²)   2(yz-wx)   ]
+        #        [ 2(xz-wy)     2(yz+wx)     1-2(x²+y²) ]
+        #
+        # Normalized gravity in the world frame: g_w = [0, 0, -1]^T
+        #
+        # Transform gravity into the body frame:
+        #   g_b = R(q)^T @ g_w
+        #   g_b,z = -R[2, 2]
+        #         = -(1 - 2(x² + y²))
+        #         = 2(x² + y²) - 1
+        #
+        # This is equivalent to quat_apply_inverse(q, g_w)[..., 2],
+        # without computing the full projected gravity vector.
+        #
 
-        # TODO: continue from here
+        ref_gravity_z = 2.0 * ref_body_quat_w[:,:,0,1:3].square().sum(dim=-1) - 1.0
+        rob_gravity_z = 2.0 * rob_body_quat_w[1:,:,0,1:3].square().sum(dim=-1) - 1.0
+        tilt_error = (ref_gravity_z - rob_gravity_z).abs()
+        height_error = (ref_body_pos_w[:,:,0,2] - rob_body_pos_w[1:,:,0,2]).abs()
+
+        normalized_error = torch.maximum(height_error / height_threshold, tilt_error / tilt_threshold)
+        term_prob = torch.sigmoid((normalized_error - 1.0) / softness) # [...,]
+
+        #
+        # Compute critic value targets
+        #
         
-        
+        _motion = motion.expand(self.pi_training_H + 1, -1, -1).clone() # [pi_training_H+1, batch, 2]
+        _motion[:, :, 1] += torch.arange(self.pi_training_H + 1, device=motion.device)[:, None]
+        _motion[1:].masked_fill_(truncated_traj[..., None], 0)
+
+        critic_goal = self.motion_cmd_term.compute_goal(
+            _motion.reshape(-1, 2),
+            rob_root_pos_w=qpos_traj[..., 0:3].reshape(-1, 3),
+            rob_root_quat_w=qpos_traj[..., 3:7].reshape(-1, 4),
+            rel_pos="robot"
+        ).reshape([self.pi_training_H+1, self.pi_training_batch, -1]) # [pi_training_H+1, batch, goal_dim]
+        rep_state_traj = self.dynamics.full_to_rep(full_state_traj) # [pi_training_H+1, batch, rep_state_dim]
+
+        valid = ~truncated_traj  # [H, batch]
+        bootstrap_idx = valid.long().sum(dim=0)  # [batch]
+        batch_idx = torch.arange(self.pi_training_batch, device=rewards.device)
+
+        bootstrap_value = self.critic(
+            critic_goal[bootstrap_idx, batch_idx],
+            rep_state_traj[bootstrap_idx, batch_idx],
+            sim_ctx
+        )  # [batch]
+
+        #
+        # Compute multi-step returns for actor and critic training
+        #
+        # Official implementation:
+        # https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/learners/policy_learner.py#L33-L42
+        # https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/learners/policy_learner.py#L145-L175
+        #
+        # Actor:
+        #   G_K = min(V(s_K), V_max)
+        #   G_t = r_t + gamma * (1 - p_t) * G_{t+1}
+        #   J_pi = G_0
+        #
+        # Critic (without gradients):
+        #   G_K = V(s_K)
+        #   G_t = r_t + gamma * (1 - p_t) * G_{t+1}
+        #   V_target_t = min(G_t, V_max)
+        #
+
+        pi_return = bootstrap_value.clamp(max=self.max_value)
+        critic_return = bootstrap_value.detach()
+        value_targets = torch.empty_like(rewards)
+
+        for t in reversed(range(self.pi_training_H)):
+            discount = self.gamma * (1.0 - term_prob[t])
+
+            # Actor return
+            pi_return = torch.where(valid[t], rewards[t] + discount * pi_return, pi_return)
+
+            # Critic return
+            with torch.no_grad():
+                critic_return = torch.where(valid[t], rewards[t] + discount * critic_return, critic_return)
+                value_targets[t] = critic_return
+
+        value_targets = value_targets.clamp(max=self.max_value)
+        value_targets.masked_fill_(~valid, 0.0)
+
+        return (
+            pi_return,                     # [batch]
+            critic_goal[:-1].detach(),     # [H, batch, goal_dim]
+            rep_state_traj[:-1].detach(),  # [H, batch, rep_state_dim]
+            value_targets,                 # [H, batch]
+            valid,                         # [H, batch]
+        )
 
     def train_pi(self):
         data, proprio_history = self.buffer.sample_starts(batch=self.pi_training_batch, proprio_H=self.proprio_H)
@@ -438,6 +584,15 @@ class SuperMimic():
         prev_action = proprio_history[:, -1, -self.action_dim:] # [batch, action_dim], used for reward computation
 
 
+         #
+        # Freeze world model and critic parameters for actor training.
+        # Preserve gradients through their inputs.
+        #
+        self.policy.train()
+        self.motion_encoder.train()
+        self.dynamics_network.eval().requires_grad_(False)
+        self.critic.eval().requires_grad_(False)
+
         #
         # Rollout imagined trajectory
         # full_state_traj:  [pi_training_H+1, batch, full_state_dim]
@@ -445,23 +600,73 @@ class SuperMimic():
         # truncated_traj:   [pi_training_H, batch]
         #
         full_state_traj, action_traj, truncated_traj = self.rollout_pi_train(full_state, proprio_history, sim_ctx, motion)
-        
 
         #
-        # Compute reward and termination using imagined trajectory
+        # Compute the loss / target needed for actor-critic training
         #
-        ref_frame_idx = self.motion_cmd_term.get_frame_idx(motion, include_future=False) # [batch]
-        ref_frame_idx = ref_frame_idx[:, None] + torch.arange(0, self.pi_training_H, dtype=torch.long, device=self.device)[None, :] # [batch, pi_training_H]
-
-        self.compute_reward_and_termination_prob(
-            full_state_traj,
-            prev_action,
-            action_traj,
-            truncated_traj,
-            ref_frame_idx.T
-        )
-
         
+
+        pi_return, critic_goal, rep_state_traj, value_targets, valid = self.compute_pi_training_targets(
+            full_state_traj, 
+            sim_ctx,
+            prev_action, 
+            action_traj, 
+            motion,
+            truncated_traj
+        ) 
+
+
+        self.dynamics_network.train().requires_grad_(True)
+        self.critic.train().requires_grad_(True)
+
+        #
+        # Actor training
+        #
+        active = valid.any(dim=0) # [batch]
+        if not active.any():
+            return 0.0, 0.0
+
+        pi_loss = -pi_return[active].mean()
+
+        self.pi_optimizer.zero_grad(set_to_none=True)
+        pi_loss.backward()
+
+        nn.utils.clip_grad_norm_(self.pi_params, max_norm=1.0)
+        nn.utils.clip_grad_value_(self.pi_params, clip_value=0.1)
+
+        self.pi_optimizer.step()
+
+
+        #
+        # Critic training
+        #
+        t, b = valid.nonzero(as_tuple=True)
+
+        goal = critic_goal[t, b]          # [N, goal_dim]
+        rep_state = rep_state_traj[t, b]  # [N, rep_state_dim]
+        ctx = sim_ctx[b]                  # [N, sim_ctx_dim]
+        targets = value_targets[t, b]     # [N]
+
+        # Construct minibatches
+        n = targets.numel()
+        perm = torch.randperm(n, device=targets.device)
+        batches = perm.tensor_split(min(4, n))
+
+        v_losses = []
+
+        for _ in range(5):
+            for idx in batches:
+
+                value = self.critic(goal[idx], rep_state[idx], ctx[idx])
+                v_loss = (value - targets[idx]).square().mean()
+
+                self.v_optimizer.zero_grad(set_to_none=True)
+                v_loss.backward()
+                nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=1.0)
+                self.v_optimizer.step()
+                v_losses.append(v_loss.detach())
+
+        return pi_loss.item(), torch.stack(v_losses).mean().item()
     
     def train(self, iterations=1):
 

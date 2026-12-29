@@ -11,7 +11,8 @@ def construct_mlp(dims, zero_final_layer=False):
     
     for i in range(len(dims) - 2):
         layers.append(nn.Linear(dims[i], dims[i+1]))
-        layers.append(nn.ELU())
+        layers.append(nn.LayerNorm([dims[i+1]]))
+        layers.append(nn.GELU())
 
     final_layer = nn.Linear(dims[-2], dims[-1])
     
@@ -58,6 +59,6 @@ def relative_pose(ref_pos, ref_quat, rob_pos, rob_quat):
 
     rel_ori = quat_mul(quat_inv(rob_quat), ref_quat) # [..., 4]
     rel_ori = matrix_from_quat(rel_ori) # [..., 3, 3]
-    rel_ori = rel_ori[..., 1:].flatten(-2) # [..., 6]
+    rel_ori = rel_ori[..., :-1].flatten(-2) # [..., 6]
 
     return torch.cat([rel_pos, rel_ori], dim=-1)

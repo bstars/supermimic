@@ -57,6 +57,11 @@ class MotionCommandTerm(CommandTerm):
         super().__init__(cfg, env)
 
         #
+        # Constants
+        #
+        self.goal_dim = self.cfg.num_future_frames * (3+6+29+29)
+
+        #
         # Robot
         #
         self.robot: Entity = env.scene[cfg.entity_name]
