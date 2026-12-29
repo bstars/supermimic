@@ -21,7 +21,7 @@ import tasks.motion_tracking.rewards as mt_rewards
 
 class SuperMimic():
     """
-    Each actor update requires a fresh imagined rollout. The critic reuses that rollout for 20 gradient updates.
+    TODO: Add empirical observation normalization
     """
     def __init__(self, num_envs, device="cuda:0", debug_vis=False):
         num_future_frames = 10
@@ -98,13 +98,13 @@ class SuperMimic():
         # Training setup for world model
         #
         self.wm_training_H = 8
-        self.wm_training_batch = 64
+        self.wm_training_batch = 1024
 
         #
         # Training setup for policy
         #
-        self.pi_training_H = 20 
-        self.pi_training_batch = 32
+        self.pi_training_H = 32
+        self.pi_training_batch = 2048
 
         #
         # Initialize data buffer
@@ -113,7 +113,7 @@ class SuperMimic():
             self.obs, 
             torch.zeros([self.env.num_envs, self.action_dim]), # dummy action for initialization
             device=device,
-            capacity=2048
+            capacity=1024
         )
 
         # 
@@ -186,6 +186,12 @@ class SuperMimic():
         #     dynamic=False,
         # ) # disable compile for debugging
 
+        #
+        # Training statistics
+        #
+        self.current_episode_return = torch.zeros(num_envs, dtype=torch.float32, device=device)
+        self.last_episode_return = torch.zeros(num_envs, dtype=torch.float32, device=device)
+
     def add_proprio_noise(self, proprio: torch.Tensor):
         noise = (2.0 * torch.rand_like(proprio) - 1.0) * self.proprio_noise_bounds
         return proprio + noise.detach()
@@ -202,15 +208,27 @@ class SuperMimic():
             motion = self.obs["motion"]
             rob_root_pos_w, rob_root_quat_w, _, _, _, _  = self.dynamics.decompose_full_state(full_state)
             goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w)
-            
-            
+
+            # query actor and save data
             latent = self.motion_encoder(goal)
             action = self.policy(latent, self.proprio_history)
-            # print(action.shape)
-            next_obs, _, terminated, truncated, extras = self.env.step(action)
+            action = action + 0.05 * torch.randn_like(action)
+
+            next_obs, reward, terminated, truncated, extras = self.env.step(action)
             self.buffer.append(self.obs, action, terminated, truncated)
 
+            # update statistics
             done = terminated | truncated
+            self.current_episode_return += reward
+
+            self.last_episode_return = torch.where(
+                done,
+                self.current_episode_return,
+                self.last_episode_return,
+            )
+            self.current_episode_return.masked_fill_(done, 0.0)
+
+            # update observation
             newest = self.add_proprio_noise(next_obs["proprio"])[:, None, :]  # [num_envs, 1, proprio_dim]
             history = torch.cat([self.proprio_history[:, 1:], newest], dim=1)
             self.proprio_history = torch.where(done[:, None, None], newest, history)
@@ -269,6 +287,8 @@ class SuperMimic():
         return full_state_pred
 
     def train_wm(self):
+        self.dynamics_network.train().requires_grad_(True)
+
         data = self.buffer.sample_segments(self.wm_training_batch, self.wm_training_H)
         full_state_true = data["full_state"] # [H, batch, full_state_dim]
         action = data["action"]             # [H, batch, action_dim]
@@ -588,6 +608,9 @@ class SuperMimic():
         )
 
     def train_pi(self):
+        self.dynamics_network.eval().requires_grad_(False)
+        self.critic.eval().requires_grad_(False)
+
         data, proprio_history, same_as_first = self.buffer.sample_starts(
             batch=self.pi_training_batch,
             proprio_H=self.proprio_H,
@@ -639,10 +662,6 @@ class SuperMimic():
             truncated_traj
         ) 
 
-
-        self.dynamics_network.train().requires_grad_(True)
-        self.critic.train().requires_grad_(True)
-
         #
         # Actor training
         #
@@ -664,6 +683,7 @@ class SuperMimic():
         #
         # Critic training
         #
+        self.critic.train().requires_grad_(True)
         t, b = valid.nonzero(as_tuple=True)
 
         goal = critic_goal[t, b]          # [N, goal_dim]
@@ -692,36 +712,46 @@ class SuperMimic():
 
         return pi_loss.item(), torch.stack(v_losses).mean().item()
     
-    def train(self, iterations=1):
+    def train(self, iterations=10000):
+        self.collect_data(32)
 
+        for i in range(iterations):
+            self.collect_data(4)
 
-        #
-        # Initial data collection
-        #
-        self.collect_data(64)
+            wm_loss = sum(self.train_wm() for _ in range(10)) / 10
+            pi_loss, v_loss = self.train_pi()
 
-        # self.buffer.sample_starts(4, self.proprio_H)
+            if i % 10 == 0:
+                print(f"Iter {i} | WM: {wm_loss:.4f} | "
+                    f"Actor: {pi_loss:.4f} | Critic: {v_loss:.4f} | "
+                    f"Reward: {self.last_episode_return.mean().item():.4f}")
 
-        for _ in range(iterations):
-            pass
+    def save(self, fname):
+        ckpt = {
+            "world_model": self.dynamics_network.state_dict(),
+            "motion_encoder": self.motion_encoder.state_dict(),
+            "policy": self.policy.state_dict(),
+            "critic": self.critic.state_dict(),
+            "wm_optimizer": self.wm_optimizer.state_dict(),
+            "policy_optimizer": self.pi_optimizer.state_dict(),
+            "critic_optimizer": self.v_optimizer.state_dict()
+        }
+        torch.save(ckpt, fname)
 
-            #
-            # Train world model
-            #
+    def load(self, fname):
+        ckpt = torch.load(fname, map_location="cpu", weights_only=True)
 
-            wm_loss = self.train_wm()
-            print(wm_loss)
-
-            #
-            # Train policy
-            # 
-
-            self.train_pi()
-
-
+        self.dynamics_network.load_state_dict(ckpt["world_model"])
+        self.motion_encoder.load_state_dict(ckpt["motion_encoder"])
+        self.policy.load_state_dict(ckpt["policy"])
+        self.critic.load_state_dict(ckpt["critic"])
+        
+        self.wm_optimizer.load_state_dict(ckpt["wm_optimizer"])
+        self.pi_optimizer.load_state_dict(ckpt["policy_optimizer"])
+        self.v_optimizer.load_state_dict(ckpt["critic_optimizer"])
 
 if __name__ == '__main__':
 
     # dummy test code
-    supermimic = SuperMimic(num_envs=4, device="cuda:0", debug_vis=False)
-    supermimic.train(1)
+    supermimic = SuperMimic(num_envs=2048, device="cuda:0", debug_vis=False)
+    supermimic.train(5000)
