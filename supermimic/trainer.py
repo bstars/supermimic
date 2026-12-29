@@ -66,6 +66,14 @@ class SuperMimic():
         self.max_value = self.max_reward / (1.0 - self.gamma) 
         # https://github.com/HybridRobotics/supermimic/blob/main/src/supermimic/learners/policy_learner.py#L147-L168
 
+        self.proprio_noise_bounds = torch.tensor(
+            [0.2] * 3       # base angular velocity
+            + [0.05] * 3    # projected gravity
+            + [0.01] * 29   # joint position
+            + [0.5] * 29    # joint velocity
+            + [0.0] * 29,   # previous action
+            device=device,
+        )
 
         action_term = self.env.action_manager.get_term("joint_pos")
         self.action_offset = action_term._offset[0].clone()
@@ -82,7 +90,8 @@ class SuperMimic():
         # Proprioception observation
         #
         self.proprio_H = 5
-        self.proprio_history = self.obs["proprio"][:, None, :].repeat(1, self.proprio_H, 1) # [num_env, proprio_H, proprio_dim]
+        proprio = self.add_proprio_noise(self.obs["proprio"])
+        self.proprio_history = proprio[:, None, :].repeat(1, self.proprio_H, 1) # [num_env, proprio_H, proprio_dim]
         
 
         #
@@ -103,7 +112,8 @@ class SuperMimic():
         self.buffer = Buffer(
             self.obs, 
             torch.zeros([self.env.num_envs, self.action_dim]), # dummy action for initialization
-            device=device
+            device=device,
+            capacity=2048
         )
 
         # 
@@ -176,7 +186,9 @@ class SuperMimic():
         #     dynamic=False,
         # ) # disable compile for debugging
 
-
+    def add_proprio_noise(self, proprio: torch.Tensor):
+        noise = (2.0 * torch.rand_like(proprio) - 1.0) * self.proprio_noise_bounds
+        return proprio + noise.detach()
 
     @torch.no_grad()
     def collect_data(self, num_steps):
@@ -199,7 +211,7 @@ class SuperMimic():
             self.buffer.append(self.obs, action, terminated, truncated)
 
             done = terminated | truncated
-            newest = next_obs["proprio"][:, None, :]  # [num_envs, 1, proprio_dim]
+            newest = self.add_proprio_noise(next_obs["proprio"])[:, None, :]  # [num_envs, 1, proprio_dim]
             history = torch.cat([self.proprio_history[:, 1:], newest], dim=1)
             self.proprio_history = torch.where(done[:, None, None], newest, history)
             self.obs = next_obs
@@ -373,6 +385,7 @@ class SuperMimic():
                 joint_vel - self.default_joint_vel,
                 action,
             ], dim=-1)
+            next_proprio = self.add_proprio_noise(next_proprio)
 
             current_proprio_history = torch.cat([
                 current_proprio_history[:, 1:, :],
@@ -575,7 +588,18 @@ class SuperMimic():
         )
 
     def train_pi(self):
-        data, proprio_history = self.buffer.sample_starts(batch=self.pi_training_batch, proprio_H=self.proprio_H)
+        data, proprio_history, same_as_first = self.buffer.sample_starts(
+            batch=self.pi_training_batch,
+            proprio_H=self.proprio_H,
+        )
+
+        # padded proprio history share the same noise
+        proprio_history = self.add_proprio_noise(proprio_history)
+        proprio_history = torch.where(
+            same_as_first[..., None],
+            proprio_history[:, :1, :],
+            proprio_history,
+        )
 
         # proprio_history [batch, proprio_H, proprio_dim]
         full_state = data["full_state"] # [batch, full_state_dim]

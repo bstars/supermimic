@@ -115,7 +115,6 @@ class MotionCommandTerm(CommandTerm):
         # 
         # Commands
         #
-        self._resampled = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._motion = torch.zeros([self.num_envs, 2], dtype=torch.long, device=self.device) # first column is motion idx, second column is time step in that motion
         self._frame_offsets = torch.arange(self.cfg.num_future_frames, device=self.device) * self.cfg.num_future_spacing
         
@@ -337,16 +336,13 @@ class MotionCommandTerm(CommandTerm):
         # Update
         #
         self.robot.clear_state(env_ids=env_ids)
-        self._resampled[env_ids] = True
+        self._motion[env_ids, 1] += 1
 
 
     @torch.no_grad()
     def _update_command(self):
-        env_ids = (~self._resampled).nonzero(as_tuple=False).squeeze(-1)
-        if env_ids.numel() > 0:
-            self._motion[env_ids, 1] += 1
-
-        self._resampled[:] = False
+        # Newly reset environments already advanced in _resample_command.
+        self._motion[:, 1] += (self._env.episode_length_buf > 0).long()
 
     def motion_finished(self, motion=None):
         _motion = motion if motion is not None else self._motion

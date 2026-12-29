@@ -215,4 +215,5 @@ class Buffer:
             self._storage_ids(history_ids), env_ids
         ]
 
-        return data, proprio_history
+        same_as_first = history_ids == history_ids[:, :1]
+        return data, proprio_history, same_as_first
