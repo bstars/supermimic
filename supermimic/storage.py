@@ -1,9 +1,12 @@
 import torch
 from tensordict import TensorDict
 
+
 class Buffer:
     """
-    The keys contains:
+    Fixed-size circular replay buffer.
+
+    The keys contain:
         proprio
         full_state
         sim_ctx
@@ -12,43 +15,101 @@ class Buffer:
         terminated
         truncated
     """
-    def __init__(self, obs: TensorDict, action: torch.Tensor, device):
-        self.num_envs = num_envs = action.shape[0]
-        self.state_keys = obs.keys()
-        self.device = device
+    def __init__(self, obs: TensorDict, action: torch.Tensor, device, capacity=10000):
+        if capacity < 1:
+            raise ValueError("capacity must be positive")
 
+        self.num_envs = action.shape[0]
+        self.state_keys = tuple(obs.keys())
+        self.device = device
+        self.capacity = capacity
+
+        self._size = 0          # Number of valid timesteps
+        self._write_idx = 0     # Physical index for the next insertion
+
+        #
+        # Preallocate storage
+        #
         dic = {
             key: torch.empty(
-                (0, *obs[key].shape),
+                (capacity, *obs[key].shape),
                 dtype=obs[key].dtype,
                 device=device,
             )
-            for key in obs.keys()
+            for key in self.state_keys
         }
-        dic["action"] = torch.empty([0, *action.shape], dtype=action.dtype, device=device)  # [T, num_envs, action_dim]
-        dic["terminated"] = torch.empty([0, self.num_envs], dtype=torch.bool, device=device)    # [T, num_envs]
-        dic["truncated"] = torch.empty([0, self.num_envs], dtype=torch.bool, device=device)      # [T, num_envs]
 
-        self.data = TensorDict(source=dic, batch_size=[0, self.num_envs], device=self.device)
-
-    def __len__(self):  return self.data.batch_size[0]
-
-    def append(self, obs: TensorDict, action: torch.Tensor, terminated: torch.Tensor, truncated: torch.Tensor):
-        dic = {key: obs[key].detach() for key in self.state_keys}
-        dic["action"] = action.detach()
-        dic["terminated"] = terminated.detach().bool()
-        dic["truncated"] = truncated.detach().bool()
-
-        step = TensorDict(
-            source=dic,
-            batch_size=[self.num_envs],
-            device=self.device,
+        dic["action"] = torch.empty(
+            (capacity, *action.shape), dtype=action.dtype, device=device
         )
-        self.data = torch.cat([self.data, step.unsqueeze(0)], dim=0)
+        dic["terminated"] = torch.empty(
+            (capacity, self.num_envs), dtype=torch.bool, device=device
+        )
+        dic["truncated"] = torch.empty_like(dic["terminated"])
+
+        self._data = TensorDict(
+            source=dic,
+            batch_size=[capacity, self.num_envs],
+            device=device,
+        )
+
+    def __len__(self):
+        return self._size
+
+    def _storage_ids(self, time_ids):
+        """
+        Convert chronological time indices to physical storage indices.
+
+        Logical time 0 is the oldest retained timestep.
+        Logical time len(self)-1 is the newest timestep.
+        """
+        return (self._write_idx - self._size + time_ids) % self.capacity
+
+    @property
+    def data(self):
+        """
+        Return valid data in chronological order.
+
+        Mainly for debugging. May allocate a copy after wraparound.
+        Avoid using this property during sampling.
+        """
+        if self._size < self.capacity or self._write_idx == 0:
+            return self._data[:self._size]
+
+        i = self._write_idx
+        return torch.cat([self._data[i:], self._data[:i]], dim=0)
+
+    @torch.no_grad()
+    def append(
+        self,
+        obs: TensorDict,
+        action: torch.Tensor,
+        terminated: torch.Tensor,
+        truncated: torch.Tensor
+    ):
+        #
+        # Write current timestep
+        #
+        i = self._write_idx
+
+        for key in self.state_keys:
+            self._data[key][i].copy_(obs[key])
+
+        self._data["action"][i].copy_(action)
+        self._data["terminated"][i].copy_(terminated)
+        self._data["truncated"][i].copy_(truncated)
+
+        #
+        # Advance circular buffer
+        #
+        self._write_idx = (i + 1) % self.capacity
+        self._size = min(self._size + 1, self.capacity)
 
     def sample_segments(self, batch: int, H):
         """
-        Sample segments of trajectories. Each [H] might contain segments from multiple trajectories
+        Sample segments of trajectories.
+        Each segment might contain multiple episodes.
+
         :param batch: batch size
         :param H: horizon
 
@@ -62,6 +123,8 @@ class Buffer:
             terminated: [H, batch]
             truncated: [H, batch]
         """
+        if not 1 <= H <= len(self):
+            raise ValueError(f"Cannot sample H={H} from {len(self)} steps")
 
         env_ids = torch.randint(
             self.num_envs, (batch,), device=self.device
@@ -70,61 +133,86 @@ class Buffer:
             len(self) - H + 1, (batch,), device=self.device
         )
 
-        # [horizon, batch]: consecutive timesteps within each column.
+        #
+        # Construct chronological indices
+        #
         time_ids = (
             starts[None, :]
             + torch.arange(H, device=self.device)[:, None]
-        )
+        )  # [H, batch]
 
-        # Broadcast environment indices over time, preserving each trajectory.
-        # data[h, b] = self.data[time_ids[h, b], env_ids[0, b]]
-        data = self.data[time_ids, env_ids[None, :]] 
+        #
+        # Convert to physical storage indices
+        #
+        storage_ids = self._storage_ids(time_ids)
+        data = self._data[storage_ids, env_ids[None, :]]
 
         return data
 
     def sample_starts(self, batch: int, proprio_H: int):
         """
-        Sample trajectory initial states with computed proprio_history
-
-        We don't care about the truncation / termination after the sampled starts, it will be dealt by
-        reference motion boundary
+        Sample trajectory initial states with computed proprio_history.
 
         :param batch: batch size
         :param proprio_H: proprio history length
 
         :return data: TensorDict with shape [batch, xxx]
-            proprio: [batch, proprio_dim] (should not be used)
+            proprio: [batch, proprio_dim]
             full_state: [batch, full_state_dim]
             sim_ctx: [batch, ctx_dim]
             motion: [batch, 2]
-            action: [batch, action_dim] (should not be used)
-            terminated: [batch] (should not be used)
-            truncated: [batch] (should not be used)
+            action: [batch, action_dim]
+            terminated: [batch]
+            truncated: [batch]
 
-        :return proprio_history: torch.Tensor, [batch, proprio_H, proprio_dim]
+        :return proprio_history: [batch, proprio_H, proprio_dim]
         """
-        env_ids = torch.randint(self.num_envs, (batch,), device=self.device)
-        starts = torch.randint(len(self), (batch,), device=self.device)
-        data = self.data[starts, env_ids]
+        if len(self) == 0 or proprio_H < 1:
+            raise ValueError("Need a nonempty buffer and positive proprio_H")
+
+        env_ids = torch.randint(
+            self.num_envs, (batch,), device=self.device
+        )
+        starts = torch.randint(
+            len(self), (batch,), device=self.device
+        )
+
+        data = self._data[self._storage_ids(starts), env_ids]
 
         #
         # Build proprio history
         #
         offsets = torch.arange(1 - proprio_H, 1, device=self.device)
-        time_ids = (starts[:, None] + offsets).clamp_min(0)  # [batch, proprio_H]
-        env_ids = env_ids[:, None] # [batch, 1]
+        time_ids = (starts[:, None] + offsets).clamp_min(0)
+        storage_ids = self._storage_ids(time_ids)  # [batch, proprio_H]
 
+        env_ids = env_ids[:, None]  # [batch, 1]
 
+        #
+        # Find episode boundaries
+        #
         done = torch.logical_or(
-            self.data["terminated"][time_ids, env_ids],
-            self.data["truncated"][time_ids, env_ids]
-        ) # [batch, proprio_H]
+            self._data["terminated"][storage_ids, env_ids],
+            self._data["truncated"][storage_ids, env_ids]
+        )  # [batch, proprio_H]
+
         done[:, -1] = False  # The sampled start is always usable.
 
-        needs_pad = done.flip(1).cummax(dim=1).values.flip(1) # [batch, proprio_H], something like [True, True, False, False, Falses] for each instance
-        first_valid = needs_pad.sum(dim=1, keepdim=True) # [batch, 1]
-        first_time = time_ids.gather(1, first_valid) # [batch, 1]
+        #
+        # Pad history before the most recent episode boundary
+        # All index comparisons use chronological time indices.
+        #
+        needs_pad = done.flip(1).cummax(dim=1).values.flip(1)
+        first_valid = needs_pad.sum(dim=1, keepdim=True)
+        first_time = time_ids.gather(1, first_valid)
+
         history_ids = torch.maximum(time_ids, first_time)
-        proprio_history = self.data["proprio"][history_ids, env_ids]
+
+        #
+        # Retrieve proprio history
+        #
+        proprio_history = self._data["proprio"][
+            self._storage_ids(history_ids), env_ids
+        ]
 
         return data, proprio_history
