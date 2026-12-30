@@ -15,21 +15,28 @@ from tasks.motion_tracking.env import make_env_cfg
 
 
 if __name__ == '__main__':
-    motions = ["dance1_subject2"]
+
+    motions = [
+        # "walk1_subject2",
+        "dance1_subject2",
+        # "fight1_subject2",
+    ]
     env_cfg = make_env_cfg(
-        num_envs=16,
+        num_envs=4,
         env_spacing=2.0,
         motions=motions,
         num_future_frames=10,
         num_future_spacing=5,
-        data_num_frames=4000,
+        data_num_frames=5000,
         play_start_idx=0,
         debug_vis=True
     )
-
+    env_cfg.events.clear()
+    env_cfg.episode_length_s = 1_000_000
     supermimic = SuperMimic(env_cfg, device="cuda:0")
     supermimic.load("./mimic.pth")
 
     supermimic.motion_encoder.eval()
     supermimic.policy.eval()
+    
     supermimic.collect_data(1_000_000)

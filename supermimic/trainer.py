@@ -5,14 +5,16 @@ from mjlab.viewer import ViserPlayViewer
 from mjlab.envs import ManagerBasedRlEnvCfg, ManagerBasedRlEnv
 from tensordict import TensorDict
 from mjlab.utils.lab_api.math import quat_inv, quat_conjugate, quat_mul, axis_angle_from_quat, yaw_quat, quat_apply
+from rsl_rl.modules import EmpiricalNormalization
+
 
 from tasks.motion_tracking.env import make_env_cfg
 from tasks.motion_tracking.commands import MotionCommandTerm
 from supermimic.actor_critic import PolicyNetwork, Encoder, CriticNetwork
-from supermimic.dynamics import GenCoordDynamics, DynamicsNetwork
+from supermimic.dynamics import GenCoordDynamics
 from supermimic.storage import Buffer
 from supermimic.kinematics import ForwardKinematics
-from utils import relative_pose
+from utils import relative_pose, construct_mlp
 
 
 import g1
@@ -23,7 +25,7 @@ class SuperMimic():
     """
     TODO: Add empirical observation normalization
     """
-    def __init__(self, env_cfg, device="cuda:0"):        
+    def __init__(self, env_cfg, device="cuda:0", compile=False):        
         self.env = ManagerBasedRlEnv(env_cfg, device, render_mode=None)
         self.motion_cmd_term: MotionCommandTerm = self.env.command_manager.get_term("motion")
         self.obs, extras = self.env.reset()
@@ -48,7 +50,7 @@ class SuperMimic():
         self.sim_ctx_dim = self.obs['sim_ctx'].shape[1]
         self.action_dim = self.env.action_manager.total_action_dim
         self.proprio_dim = self.obs["proprio"].shape[-1]
-        self.latent_dim = 32
+        self.latent_dim = 128
         self.goal_dim = self.motion_cmd_term.goal_dim
         self.num_tracked_bodies = len(g1.G1_TRACKED_BODY_NAMES)
         self.gamma = 0.99
@@ -79,7 +81,7 @@ class SuperMimic():
         #
         # Proprioception observation
         #
-        self.proprio_H = 5
+        self.proprio_H = 10
         proprio = self.add_proprio_noise(self.obs["proprio"])
         self.proprio_history = proprio[:, None, :].repeat(1, self.proprio_H, 1) # [num_env, proprio_H, proprio_dim]
         
@@ -115,22 +117,18 @@ class SuperMimic():
             decimation=self.env.cfg.decimation
         )
 
-        self.dynamics_network = DynamicsNetwork(
-            self.dynamics,
-            action_dim=self.action_dim,
-            sim_ctx_dim=self.sim_ctx_dim,
-            action_offset=self.action_offset,
-            action_scale=self.action_scale,
-            hidden_dims=[1024, 2048, 1024],
-            device=self.device,
-        ).to(self.device)
+        self.dynamics_network = construct_mlp([
+            self.dynamics.rep_state_dim + self.action_dim + self.sim_ctx_dim,
+            1024, 2048, 2048, 1024,
+            self.dynamics.prediction_dim
+        ]).to(device)
 
-        self.wm_optimizer = torch.optim.Adam(self.dynamics_network.parameters(), lr=3e-4, weight_decay=1e-3)
+        self.wm_optimizer = torch.optim.Adam(self.dynamics_network.parameters(), lr=2e-4)
 
         #
         # Actor
         #
-        self.motion_encoder = Encoder(self.goal_dim, [1024, 512, 256, 128], self.latent_dim).to(device)
+        self.motion_encoder = Encoder(self.goal_dim, [1024, 512, 128], self.latent_dim).to(device)
         self.policy = PolicyNetwork(
             latent_dim=self.latent_dim,
             proprio_H=self.proprio_H,
@@ -144,11 +142,7 @@ class SuperMimic():
             *self.motion_encoder.parameters(),
         ]
 
-        self.pi_optimizer = torch.optim.Adam(
-            self.pi_params,
-            lr=3e-4,
-            weight_decay=1e-3
-        )
+        self.pi_optimizer = torch.optim.Adam(self.pi_params, lr=2e-4)
 
         #
         # Critic
@@ -159,7 +153,7 @@ class SuperMimic():
             self.sim_ctx_dim,
             hidden_dims=[1024, 256, 128]
         ).to(device)
-        self.v_optimizer =  torch.optim.Adam(self.critic.parameters(), lr=3e-4, weight_decay=1e-3)
+        self.v_optimizer =  torch.optim.Adam(self.critic.parameters(), lr=2e-4)
 
         #
         # Forward kinematics
@@ -170,21 +164,61 @@ class SuperMimic():
             namespace="robot"
         ).to(device)
 
-        # self.fk = torch.compile(
-        #     self.fk,
-        #     fullgraph=True,
-        #     dynamic=False,
-        # ) # disable compile for debugging
-
         #
         # Training statistics
         #
         self.current_episode_return = torch.zeros(self.env.num_envs, dtype=torch.float32, device=device)
         self.last_episode_return = torch.zeros(self.env.num_envs, dtype=torch.float32, device=device)
 
+        #
+        # Normalizer
+        #
+        self.normalizers = nn.ModuleDict({
+            "rep_state": EmpiricalNormalization(self.dynamics.rep_state_dim),
+            "action": EmpiricalNormalization(self.action_dim),
+            "goal": EmpiricalNormalization(self.goal_dim),
+            "proprio": EmpiricalNormalization(self.proprio_dim),
+            "sim_ctx": EmpiricalNormalization(self.sim_ctx_dim, eps=1e-4), # use empirical normalization for sim_ctx for simplicity, official code normalize by range
+        }).to(self.device)
+
+        if compile:
+            self.fk.compile(fullgraph=True, dynamic=False)
+            self.wm_step = torch.compile(self.wm_step, fullgraph=True, dynamic=False)
+    
     def add_proprio_noise(self, proprio: torch.Tensor):
         noise = (2.0 * torch.rand_like(proprio) - 1.0) * self.proprio_noise_bounds
         return proprio + noise.detach()
+
+    @torch.no_grad()
+    def update_normalizers(self, full_state, action, goal, proprio, sim_ctx):
+        n = self.normalizers
+        n["rep_state"].update(self.dynamics.full_to_rep(full_state))
+        n["action"].update(action)
+        n["goal"].update(goal)
+        n["proprio"].update(proprio)
+        n["sim_ctx"].update(sim_ctx)
+
+    def actor_step(self, goal, history):
+        n = self.normalizers
+        latent = self.motion_encoder(n["goal"](goal))
+        return self.policy(latent, n["proprio"](history))
+
+    def wm_step(self, rep_state, aux_state, sim_ctx, action):
+        n = self.normalizers
+
+        # we directly use policy output action as input to world model,
+        # instead of raw action (action * action_scale + action_offset)
+        x = torch.cat([
+            n["rep_state"](rep_state),
+            n["action"](action),
+            n["sim_ctx"](sim_ctx),
+        ], dim=-1)
+
+        prediction = self.dynamics_network(x)
+        next_aux_state, next_rep_state = self.dynamics.apply_prediction(
+            aux_state, rep_state, prediction
+        )
+        return next_rep_state, next_aux_state
 
     @torch.no_grad()
     def collect_data(self, num_steps):
@@ -197,12 +231,10 @@ class SuperMimic():
             full_state = self.obs["full_state"]
             motion = self.obs["motion"]
             rob_root_pos_w, rob_root_quat_w, _, _, _, _  = self.dynamics.decompose_full_state(full_state)
-            goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w)
+            goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w, rel_pos="robot")
 
             # query actor and save data
-            latent = self.motion_encoder(goal)
-            action = self.policy(latent, self.proprio_history)
-            # action = action + 0.05 * torch.randn_like(action)
+            action = self.actor_step(goal, self.proprio_history)
 
             next_obs, reward, terminated, truncated, extras = self.env.step(action)
             self.buffer.append(self.obs, action, terminated, truncated)
@@ -217,6 +249,9 @@ class SuperMimic():
                 self.last_episode_return,
             )
             self.current_episode_return.masked_fill_(done, 0.0)
+
+            if self.policy.training:
+                self.update_normalizers(self.obs["full_state"], action, goal, self.proprio_history[:, -1], self.obs["sim_ctx"])
 
             # update observation
             newest = self.add_proprio_noise(next_obs["proprio"])[:, None, :]  # [num_envs, 1, proprio_dim]
@@ -258,7 +293,7 @@ class SuperMimic():
         aux_state_pred = [aux_state[0]]
 
         for t in range(action.shape[0]-1):
-            _rep_state, _aux_state = self.dynamics_network(
+            _rep_state, _aux_state = self.wm_step(
                 rep_state_pred[-1], 
                 aux_state_pred[-1],
                 sim_ctx[t],
@@ -323,7 +358,7 @@ class SuperMimic():
         )
 
         self.wm_optimizer.step()
-        return loss.item()
+        return loss.detach()
 
     def rollout_pi_train(
         self, 
@@ -357,16 +392,15 @@ class SuperMimic():
             # Actor computation
             #
             rob_root_pos_w, rob_root_quat_w, _, _, _, _ = self.dynamics.decompose_full_state(current_full_state)
-            goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w)
-            latent = self.motion_encoder(goal) # [batch, latent_dim]
-            action = self.policy(latent, current_proprio_history) # [batch, action_dim]
+            goal = self.motion_cmd_term.compute_goal(motion, rob_root_pos_w, rob_root_quat_w, rel_pos="robot")
+            action = self.actor_step(goal, current_proprio_history)
 
             #
             # Forward simulate world model
             #
             current_rep_state = self.dynamics.full_to_rep(current_full_state) # [batch, rep_state_dim]
             current_aux_state = self.dynamics.full_to_aux(current_full_state) # [batch, aux_state_dim]
-            next_rep_state, next_aux_state = self.dynamics_network(
+            next_rep_state, next_aux_state = self.wm_step(
                 current_rep_state, 
                 current_aux_state,
                 sim_ctx, 
@@ -642,7 +676,7 @@ class SuperMimic():
         # Compute the loss / target needed for actor-critic training
         #
         
-
+        sim_ctx = self.normalizers["sim_ctx"](sim_ctx) # normalize sim_ctx for critic training
         pi_return, critic_goal, rep_state_traj, value_targets, valid = self.compute_pi_training_targets(
             full_state_traj, 
             sim_ctx,
@@ -657,7 +691,8 @@ class SuperMimic():
         #
         active = valid.any(dim=0) # [batch]
         if not active.any():
-            return 0.0, 0.0
+            zero = pi_return.new_zeros(())
+            return zero, zero
 
         pi_loss = -pi_return[active].mean()
 
@@ -700,20 +735,20 @@ class SuperMimic():
                 self.v_optimizer.step()
                 v_losses.append(v_loss.detach())
 
-        return pi_loss.item(), torch.stack(v_losses).mean().item()
+        return pi_loss.detach(), torch.stack(v_losses).mean().detach()
     
     def train(self, iterations=10000):
-        self.collect_data(32)
+        self.collect_data(16)
 
         for i in range(iterations):
-            self.collect_data(4)
+            self.collect_data(2)
 
             wm_loss = sum(self.train_wm() for _ in range(10)) / 10
             pi_loss, v_loss = self.train_pi()
 
             if i % 10 == 0:
-                print(f"Iter {i} | WM: {wm_loss:.4f} | "
-                    f"Actor: {pi_loss:.4f} | Critic: {v_loss:.4f} | "
+                print(f"Iter {i} | WM: {wm_loss.item():.4f} | "
+                    f"Actor: {pi_loss.item():.4f} | Critic: {v_loss.item():.4f} | "
                     f"Reward: {self.last_episode_return.mean().item():.4f}")
 
     def save(self, fname):
@@ -724,7 +759,8 @@ class SuperMimic():
             "critic": self.critic.state_dict(),
             "wm_optimizer": self.wm_optimizer.state_dict(),
             "policy_optimizer": self.pi_optimizer.state_dict(),
-            "critic_optimizer": self.v_optimizer.state_dict()
+            "critic_optimizer": self.v_optimizer.state_dict(),
+            "normalizers": self.normalizers.state_dict(),
         }
         torch.save(ckpt, fname)
 
@@ -739,6 +775,7 @@ class SuperMimic():
         self.wm_optimizer.load_state_dict(ckpt["wm_optimizer"])
         self.pi_optimizer.load_state_dict(ckpt["policy_optimizer"])
         self.v_optimizer.load_state_dict(ckpt["critic_optimizer"])
+        self.normalizers.load_state_dict(ckpt["normalizers"])
 
 if __name__ == '__main__':
 
@@ -753,9 +790,9 @@ if __name__ == '__main__':
         motions=motions,
         num_future_frames=10,
         num_future_spacing=5,
-        data_num_frames=-1,
+        data_num_frames=5000,
         debug_vis=False
     )
-    supermimic = SuperMimic(env_cfg, device="cuda:0")
+    supermimic = SuperMimic(env_cfg, device="cuda:0", compile=True)
     supermimic.train(5000)
     supermimic.save("./mimic.pth")
