@@ -2,6 +2,11 @@
 
 This is a learning-purposed from-scratch reimplementation of [SuperMimic](https://arxiv.org/abs/2610.28480). This implement basic functionalities and some alternative design choices with enough reference and comments/documents. Some minor things still in progress, including additional comments/documents comparing to the official code.
 
+**Huge thanks to GPT-6.3 Astra for explaining and finding reference code.** 
+<p align="center">
+  <img src="GPT-Astra.gif" alt="SuperMimic Demo" width="120">
+</p>
+
 ## 1. Download and Preprocess Dataset
 
 First download LAFAN dataset to any directory by running the following python code
