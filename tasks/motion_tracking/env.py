@@ -23,6 +23,7 @@ def make_env_cfg(
     num_future_frames,
     num_future_spacing,
     data_num_frames=2000, 
+    play_start_idx=None,
     debug_vis=False
 ) -> ManagerBasedRlEnvCfg:
     scene = mt_scene.make_scene_cfg(num_envs, env_spacing)
@@ -33,7 +34,7 @@ def make_env_cfg(
         num_future_spacing=num_future_spacing,
         data_start_frame=0,
         data_num_frames=data_num_frames,
-        play_start_idx=None,
+        play_start_idx=play_start_idx,
         debug_vis=debug_vis
     )
     observations = mt_observations.make_observations_cfg()

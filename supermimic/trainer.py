@@ -23,23 +23,13 @@ class SuperMimic():
     """
     TODO: Add empirical observation normalization
     """
-    def __init__(self, num_envs, device="cuda:0", debug_vis=False):
-        num_future_frames = 10
-        cfg = make_env_cfg(
-            num_envs=num_envs,
-            env_spacing=2.0,
-            motions=["walk1_subject1"],
-            num_future_frames=num_future_frames,
-            num_future_spacing=5,
-            data_num_frames=2000,
-            debug_vis=debug_vis
-        )
-        self.env = ManagerBasedRlEnv(cfg, device, render_mode=None)
+    def __init__(self, env_cfg, device="cuda:0"):        
+        self.env = ManagerBasedRlEnv(env_cfg, device, render_mode=None)
         self.motion_cmd_term: MotionCommandTerm = self.env.command_manager.get_term("motion")
         self.obs, extras = self.env.reset()
 
         self.viewer = None
-        if debug_vis:
+        if self.motion_cmd_term.cfg.debug_vis:
             zero_action = torch.zeros(
                 (self.env.num_envs, self.env.action_manager.total_action_dim),
                 device=device,
@@ -97,7 +87,7 @@ class SuperMimic():
         #
         # Training setup for world model
         #
-        self.wm_training_H = 8
+        self.wm_training_H = 12
         self.wm_training_batch = 1024
 
         #
@@ -131,7 +121,7 @@ class SuperMimic():
             sim_ctx_dim=self.sim_ctx_dim,
             action_offset=self.action_offset,
             action_scale=self.action_scale,
-            hidden_dims=[1024, 1024, 1024],
+            hidden_dims=[1024, 2048, 1024],
             device=self.device,
         ).to(self.device)
 
@@ -140,7 +130,7 @@ class SuperMimic():
         #
         # Actor
         #
-        self.motion_encoder = Encoder(num_future_frames * (9 + 29*2), [1024, 512, 256, 128], self.latent_dim).to(device)
+        self.motion_encoder = Encoder(self.goal_dim, [1024, 512, 256, 128], self.latent_dim).to(device)
         self.policy = PolicyNetwork(
             latent_dim=self.latent_dim,
             proprio_H=self.proprio_H,
@@ -189,8 +179,8 @@ class SuperMimic():
         #
         # Training statistics
         #
-        self.current_episode_return = torch.zeros(num_envs, dtype=torch.float32, device=device)
-        self.last_episode_return = torch.zeros(num_envs, dtype=torch.float32, device=device)
+        self.current_episode_return = torch.zeros(self.env.num_envs, dtype=torch.float32, device=device)
+        self.last_episode_return = torch.zeros(self.env.num_envs, dtype=torch.float32, device=device)
 
     def add_proprio_noise(self, proprio: torch.Tensor):
         noise = (2.0 * torch.rand_like(proprio) - 1.0) * self.proprio_noise_bounds
@@ -212,7 +202,7 @@ class SuperMimic():
             # query actor and save data
             latent = self.motion_encoder(goal)
             action = self.policy(latent, self.proprio_history)
-            action = action + 0.05 * torch.randn_like(action)
+            # action = action + 0.05 * torch.randn_like(action)
 
             next_obs, reward, terminated, truncated, extras = self.env.step(action)
             self.buffer.append(self.obs, action, terminated, truncated)
@@ -752,6 +742,20 @@ class SuperMimic():
 
 if __name__ == '__main__':
 
-    # dummy test code
-    supermimic = SuperMimic(num_envs=2048, device="cuda:0", debug_vis=False)
+    motions = [
+        "walk1_subject2",
+        "dance1_subject2",
+        "fight1_subject2",
+    ]
+    env_cfg = make_env_cfg(
+        num_envs=4096,
+        env_spacing=2.0,
+        motions=motions,
+        num_future_frames=10,
+        num_future_spacing=5,
+        data_num_frames=-1,
+        debug_vis=False
+    )
+    supermimic = SuperMimic(env_cfg, device="cuda:0")
     supermimic.train(5000)
+    supermimic.save("./mimic.pth")

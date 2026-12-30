@@ -241,6 +241,8 @@ if __name__ == '__main__':
     vels_hist: [num_frames, num_tracked_bodies, 6]
     """
     motion = "walk1_subject2"
+    motion = "dance1_subject2"
+    motion = "fight1_subject2"
     # motion = "fallAndGetUp1_subject1"
     interpolated = True
     max_len = 4000
